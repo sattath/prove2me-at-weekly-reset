@@ -13,6 +13,7 @@
   "test_run": false,
   "allow_web": false,
   "max_claims_per_run": 3,
+  "max_skips_per_run": 10,
   "max_submissions_per_run": 3,
   "minutes_per_claim": 40,
   "build_timeout_minutes": 20,
@@ -33,6 +34,7 @@
     "query": "",
     "sort": "votes",
     "max_statement_chars": 1500,
+    "exclude_name_prefixes": ["OpenProblems."],
     "skip_flagged": true,
     "skip_attempted_by_me": true,
     "pool_size": 15

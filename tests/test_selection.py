@@ -101,6 +101,35 @@ class SelectionTests(unittest.TestCase):
         rows = self.m._theorem_rows(api, cfg, "rev")
         self.assertEqual([(r["theorem_id"], r["_source"]) for r in rows], [("s", "saved"), ("f", "field:M1")])
 
+    def test_candidates_exclude_prefixes_and_log_the_shortlist(self):
+        import contextlib
+        import io
+        import json
+
+        class CandApi(FakeApi):
+            def get(self, path, **params):
+                if path == "/environments":
+                    return {"environments": [{"is_default": True, "mathlib_rev": "rev"}]}
+                if path.startswith("/theorems/") and not path.endswith("/open-leaves"):
+                    tid = path.split("/")[2]
+                    return {"theorem_id": tid, "theorem_name": tid, "status": "Open", "mathlib_rev": "rev",
+                            "formal_statement": "x", "audits": []}
+                return super().get(path, **params)
+
+        api = CandApi([mission(1, "tcs")], {"root1": [leaf("OpenProblems.A", 9), leaf("Easy.B", 1)]})
+        cfg = {**self.m.DEFAULT_CONFIG, "selection": self.sel(fields=["tcs"])}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.m.cmd_candidates(api, cfg, None)
+        self.assertEqual([c["theorem_id"] for c in json.loads(buf.getvalue())], ["Easy.B"])
+        logged = [e for e in self.m.ledger() if e.get("event") == "candidates"]
+        self.assertEqual([c["theorem_id"] for c in logged[-1]["candidates"]], ["Easy.B"])
+        lines = self.m.shortlist_lines(self.m.ledger())
+        self.assertIn("1 not reached", lines[1])
+        self.assertTrue(any("Easy.B" in l for l in lines))
+        tried = [*self.m.ledger(), {"event": "result", "theorem_id": "Easy.B"}]
+        self.assertIn("0 not reached", self.m.shortlist_lines(tried)[1])
+
 
 class FieldsSnapshotTests(unittest.TestCase):
     def test_without_a_key_lists_the_snapshot_and_never_calls_the_api(self):

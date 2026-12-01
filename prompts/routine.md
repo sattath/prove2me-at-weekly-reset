@@ -76,7 +76,7 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
    - `1`: Lean not ready. Rerun once; if it fails again, summary with stop reason
      "Lean/Mathlib setup failed: <last log line>", steps 4 and 5, stop.
 3. `p2m status`. Note `dry_run`, the caps, and `run_id`. Read `autoprover.config.json` for
-   `max_claims_per_run`, `minutes_per_claim`, `allow_disproofs`, `allow_sketches` (env
+   `max_claims_per_run`, `max_skips_per_run`, `minutes_per_claim`, `allow_disproofs`, `allow_sketches` (env
    overrides shown by `status` win).
 4. Earlier runs' logs are already in `logs/` (this repo); `candidates` skips the claims they
    attempted.
@@ -91,8 +91,10 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
 1. `p2m candidates > .autoprover/candidates.json`. This list already applies the user's
    selection settings; never pick claims from anywhere else. If it is empty, summary with stop
    reason "no eligible candidates", steps 4 and 5, stop.
-2. Pick up to `max_claims_per_run`, preferring short `statement_chars`, high `closability`, few
-   `platform_imports`, and statements you can see a route to. Work on them one at a time.
+2. Order the shortlist, preferring short `statement_chars`, high `closability`, few
+   `platform_imports`, and statements you can see a route to. Work through it one claim at a
+   time until `max_claims_per_run` claims have been attempted (SKIPPED claims do not count; see
+   step 2.2), `max_skips_per_run` claims have been skipped, or the shortlist runs out.
 3. Test run (`test_run` is true in the config): the run exists to show that every stage works,
    Lean included. Pick the candidate you judge easiest. Even if you then judge it infeasible,
    compile at least one Lean file before recording it (its fetched statement, or a scratch file
@@ -126,7 +128,14 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
    says; if they differ, prove the formal one. Before committing to a proof, spend a few minutes
    testing whether the statement could be false (small cases, boundary values, truncated
    subtraction or division on `ℕ`): a formalization slip makes a disproof the right answer.
-   Never prove a stronger or different statement than the one given. Read previous failed submissions' errors and do
+   Never prove a stronger or different statement than the one given.
+   Skip rule: record SKIPPED (step 2.8) only if, after this check, one of these holds:
+   (a) the claim is a recognised open research problem (say which, and its source);
+   (b) a discussion comment shows someone else is working on it (step 2.1);
+   (c) any proof needs substantial infrastructure absent from Mathlib and the platform (e.g. a
+   machine model with runtime proofs, or a whole theory), and the note names that missing piece.
+   "Hard" or "long" alone is not a reason to skip: otherwise make a real attempt (source, Lean).
+   Read previous failed submissions' errors and do
    not repeat their approach. To read an earlier attempt's Lean source, run
    `p2m solution <submission_id>` with an id from `previous_submissions` (read-only).
 3. Find the source: web-search the cited paper/book and fetch it (arXiv abstract/PDF, etc.).
@@ -209,9 +218,11 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
    labelled parts on one line: `Remaining: <what is still unproved, as precisely as possible>.
    Done: <lemmas or steps that compiled, and where the code is if saved>. Failed: <routes tried
    and why each failed>. Next: <the most promising next step and source>.` For SKIPPED, one
-   line with the reason. Every claim you started must end with a `submit` result or a `record`.
+   line starting with the skip-rule letter, e.g. `(c) needs ...`. Every claim you started must end with a `submit` result or a `record`.
 
-Then move to the next claim. Stop after `max_claims_per_run` claims.
+Then move to the next claim. Stop after `max_claims_per_run` attempted (not SKIPPED) claims,
+after `max_skips_per_run` SKIPPED claims, or when the shortlist runs out; the usage and time
+checks above still apply to every claim.
 
 ## Step 3: summary
 

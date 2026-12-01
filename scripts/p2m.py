@@ -76,7 +76,10 @@ DEFAULT_CONFIG = {
     # send data out that bypasses the environment's network allowlist. Turning it on also
     # needs the two tools on the routine; the run's self-check (`p2m safety`) enforces both.
     "allow_web": False,
+    # Claims actually attempted per run. A claim judged out of reach before any real work
+    # (SKIPPED) does not count; at most `max_skips_per_run` such skips per run.
     "max_claims_per_run": 3,
+    "max_skips_per_run": 10,
     "max_submissions_per_run": 3,
     "minutes_per_claim": 40,
     "allow_disproofs": True,
@@ -103,6 +106,8 @@ DEFAULT_CONFIG = {
         "query": "",
         "sort": "votes",
         "max_statement_chars": 1500,
+        # Theorem names starting with any of these are never shortlisted (open problems).
+        "exclude_name_prefixes": ["OpenProblems."],
         "skip_flagged": True,
         "skip_attempted_by_me": True,
         "pool_size": 15,
@@ -149,6 +154,12 @@ def load_config() -> dict:
     if isinstance(v, bool) or not isinstance(v, int) or v < 0:
         die(f"autoprover.config.json: max_comments_per_run must be a non-negative whole number, got {v!r}")
     cfg["max_comments_per_run"] = min(v, HARD_MAX_COMMENTS_PER_RUN)
+    v = cfg.get("max_skips_per_run")
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        die(f"autoprover.config.json: max_skips_per_run must be a non-negative whole number, got {v!r}")
+    v = cfg["selection"].get("exclude_name_prefixes")
+    if not isinstance(v, list) or not all(isinstance(p, str) for p in v):
+        die(f"autoprover.config.json: selection.exclude_name_prefixes must be a list of strings, got {v!r}")
     # Environment overrides, set as cloud environment variables (e.g. AUTOPROVER_DRY_RUN for a test run).
     if os.environ.get("AUTOPROVER_DRY_RUN"):
         cfg["dry_run"] = os.environ["AUTOPROVER_DRY_RUN"].lower() in ("1", "true", "yes")
@@ -658,6 +669,7 @@ def cmd_status(api: Api, cfg: dict, args) -> None:
         "dry_run": cfg["dry_run"],
         "allow_web": cfg.get("allow_web") is True,
         "max_claims_per_run": cfg["max_claims_per_run"],
+        "max_skips_per_run": cfg["max_skips_per_run"],
         "max_submissions_per_run": cfg["max_submissions_per_run"],
         "discussion": cfg["discussion"],
         "max_comments_per_run": cfg["max_comments_per_run"],
@@ -821,11 +833,14 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
     env_rev = next(e for e in api.get("/environments")["environments"] if e["is_default"])["mathlib_rev"]
     skip = previously_attempted() if sel["skip_attempted_by_me"] else set()
     skip |= {e["theorem_id"] for e in ledger() if e.get("event") == "result"}
+    excluded = tuple(sel.get("exclude_name_prefixes") or ())
     out = []
     for r in _theorem_rows(api, cfg, env_rev):
         if len(out) >= sel["pool_size"]:
             break
         if r["theorem_id"] in skip:
+            continue
+        if excluded and (r.get("theorem_name") or "").startswith(excluded):
             continue
         if "formal_statement" not in r or "mathlib_rev" not in r:
             r = {**api.get(f"/theorems/{r['theorem_id']}"), **{k: v for k, v in r.items() if k.startswith("_") or k == "closability"}}
@@ -850,6 +865,10 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
             "platform_imports": len(platform_imports((r.get("preamble") or "") + r.get("formal_statement", ""))),
             "tags": r.get("tags", []),
         })
+    # Kept in the run log, so a later look can see which claims the run passed over.
+    ledger_append({"event": "candidates", "candidates": [
+        {k: c[k] for k in ("theorem_id", "theorem_name", "source", "closability", "statement_chars")}
+        for c in out]})
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
 
@@ -2039,6 +2058,7 @@ def cmd_summary(api: Api | None, cfg: dict, args) -> None:
         lines.append(f"| {link} | {e['status']} | {e.get('submission_id', '')} | {note} |")
     if not results:
         lines.append("| (none) | | | |")
+    lines += shortlist_lines(events)
     lines += followup_lines(events)
     lines += discussion_lines(events)
     for e in events:
@@ -2052,6 +2072,20 @@ def cmd_summary(api: Api | None, cfg: dict, args) -> None:
     text = notify_text(events, cfg, rid, args.stop_reason, args.needs_user)
     (STATE / "notify.txt").write_text(text or "")
     print(f"NOTIFY: {text or 'NONE'}")
+
+
+def shortlist_lines(events: list[dict]) -> list[str]:
+    """Summary section: the shortlist `candidates` printed, and which of it was not reached."""
+    lists = [e.get("candidates") or [] for e in events if e.get("event") == "candidates"]
+    if not lists:
+        return []
+    tried = {e.get("theorem_id") for e in events if e.get("event") in ("result", "fetched")}
+    rest = [c for c in lists[-1] if c.get("theorem_id") not in tried]
+    out = ["", f"## Shortlist ({len(lists[-1])} candidates, {len(rest)} not reached)", ""]
+    out += [f"- [{c.get('theorem_name')}](https://prove2.me/theorems/{c.get('theorem_id')}) "
+            f"({c.get('source')}, closability {c.get('closability')}, {c.get('statement_chars')} chars)"
+            for c in rest]
+    return out
 
 
 def followup_lines(events: list[dict]) -> list[str]:

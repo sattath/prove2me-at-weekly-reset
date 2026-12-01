@@ -99,7 +99,7 @@ Your data repo holds your settings (`autoprover.config.json`) and the run logs. 
 
    **Do not ask about anything else**; the template's defaults are right for a new user, and asking about them only adds questions. In particular:
    - `dry_run` stays `true` (step 7 switches to live) and `test_run` stays `false` (step 6 sets it briefly).
-   - The rest of `selection` stays as is. Mention in one sentence that theorems the user saves on prove2.me are always tried first, before the fields. (For reference: `sources` runs saved theorems, then `mission_ids`, then the fields' unfinished missions, at most `missions_per_run` per run, highest closability first, and only without fields a whole-library search by votes; the filters are `max_statement_chars`, `skip_flagged` and `skip_attempted_by_me`.)
+   - The rest of `selection` stays as is. Mention in one sentence that theorems the user saves on prove2.me are always tried first, before the fields. (For reference: `sources` runs saved theorems, then `mission_ids`, then the fields' unfinished missions, at most `missions_per_run` per run, highest closability first, and only without fields a whole-library search by votes; the filters are `max_statement_chars`, `exclude_name_prefixes` (default `OpenProblems.`), `skip_flagged` and `skip_attempted_by_me`.)
    - The usage-gate keys stay at their defaults (`lead_hours` 2, the caps and margins; see *Usage gate* in the README), unless the user brings them up.
 4. Put the files on GitHub:
    - **`gh` path:** commit and push to the default branch.
