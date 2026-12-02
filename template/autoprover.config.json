@@ -12,7 +12,7 @@
   "dry_run": true,
   "test_run": false,
   "allow_web": false,
-  "max_consecutive_skips": 10,
+  "max_consecutive_skips": 100,
   "min_minutes_before_giving_up": 15,
   "max_failed_submissions_per_run": 10,
   "minutes_per_claim": 40,

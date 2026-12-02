@@ -82,7 +82,7 @@ DEFAULT_CONFIG = {
     # most one claim.
     # Claims judged out of reach before any real work (SKIPPED): the run stops after this many
     # in a row (a claim that got a real attempt resets the count).
-    "max_consecutive_skips": 10,
+    "max_consecutive_skips": 100,
     # Minimum effort before GAVE_UP / OUT_OF_TIME: `p2m record` refuses them (exit 11) until
     # this many minutes (or half the claim's time budget, if smaller) have passed since the
     # claim's `fetch`, and at least one `p2m check` has built an attempt.
