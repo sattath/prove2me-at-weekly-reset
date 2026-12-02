@@ -1446,10 +1446,9 @@ def refuse_stale(res: dict, via: str) -> None:
         "abandon this claim (already recorded as TARGET_CHANGED) and move on", 9)
 
 
-# Prove2me's soundness guard rejects "custom syntax/elaborator registration". Tested on
-# 2026-12-02 (data repo experiments/): syntax, macro_rules, elab and macro are rejected;
-# notation, local notation and infixl are accepted. elab_rules and declare_syntax_cat are the
-# same kind of command (assumed rejected, not tested).
+# Prove2me's soundness guard rejects "custom syntax/elaborator registration". Tested by real
+# submissions on 2026-12-02: syntax, macro_rules, macro, elab, elab_rules and declare_syntax_cat
+# are rejected; notation, local notation, infixl and notation3 are accepted.
 META_COMMANDS = ("syntax", "macro_rules", "macro", "elab_rules", "elab", "declare_syntax_cat")
 _META_RE = re.compile(r"^[ \t]*(?:@\[[^\]]*\][ \t]*)?(?:(?:private|protected|scoped|local|"
                       r"noncomputable|partial|unsafe)[ \t]+)*(" + "|".join(META_COMMANDS) + r")\b", re.M)
