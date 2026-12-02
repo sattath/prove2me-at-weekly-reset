@@ -54,9 +54,11 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
    but not with one of the `builtin_mcp_prefixes` that `p2m safety` lists (those are built into
    every cloud session; anything else is a connector), or if WebSearch or WebFetch is available
    while `p2m safety` says `"allow_web": false`. Then do not continue: run `p2m summary --needs-user --stop-reason
-   "unsafe routine setup: <tool names> available but not allowed; remove them (SETUP.md
-   step 5). If they are built into cloud sessions, report this to the maintainers and, until
-   then, add <their mcp__ prefix> to the routine's disallowed_tools"`, then do steps 4 and 5
+   "unsafe routine setup: <tool names> available but not allowed. Remove connectors in the
+   routine's Advanced settings; for WebSearch and WebFetch, ask Claude Code to add them to the
+   routine's disallowed_tools (the claude.ai dialog has no tools setting; SETUP.md step 5). If
+   they are built into cloud sessions, report this to the maintainers and, until then, add
+   <their mcp__ prefix> to the routine's disallowed_tools"`, then do steps 4 and 5
    and stop.
 1. Usage gate (first, before any setup): `p2m usage > .autoprover/usage.json; echo $?`.
    Then, whatever its result, keep the Prove2me key from expiring:
