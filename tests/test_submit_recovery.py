@@ -20,10 +20,10 @@ P2M = Path(__file__).resolve().parent.parent / "scripts" / "p2m.py"
 def load_p2m():
     tmp = Path(tempfile.mkdtemp())
     keys = ("AUTOPROVER_DATA", "AUTOPROVER_STATE", "AUTOPROVER_CONFIG", "AUTOPROVER_DRY_RUN",
-            "AUTOPROVER_MAX_SUBMISSIONS_PER_RUN", "PROVE2ME_WORKSPACE")
+            "AUTOPROVER_MAX_FAILED_SUBMISSIONS_PER_RUN", "PROVE2ME_WORKSPACE")
     old = {k: os.environ.get(k) for k in keys}
     cfg = tmp / "autoprover.config.json"
-    cfg.write_text(json.dumps({"dry_run": False, "max_submissions_per_run": 3}))
+    cfg.write_text(json.dumps({"dry_run": False, "max_failed_submissions_per_run": 3}))
     for k in keys:
         os.environ.pop(k, None)
     os.environ.update({"AUTOPROVER_DATA": str(tmp), "AUTOPROVER_STATE": str(tmp / "state"),
@@ -136,6 +136,19 @@ class LostSubmitTests(Base):
         self.assertEqual(self.events("submitted")[0]["submission_id"], "S1")
         self.assertEqual(self.events("result")[-1]["status"], "ACCEPTED")
 
+    def test_only_failed_uploads_count_against_the_cap(self):
+        self.cfg["max_failed_submissions_per_run"] = 1
+        ok = lambda sid: FakeApi(post={"submission_id": sid}, verdicts={sid: {"status": "ACCEPTED", "error_message": ""}})
+        for i, tid in enumerate(("T1", "T2", "T3")):  # accepted proofs are not limited
+            self.assertEqual(self.submit(ok(f"S{i}"), theorem_id=tid)[0], 0)
+        self.assertEqual(self.m.failed_submissions(self.m.ledger()), 0)
+        bad = FakeApi(post={"submission_id": "SX"}, verdicts={"SX": {"status": "FAILED", "error_message": "macro"}})
+        self.assertEqual(self.submit(bad, theorem_id="T4")[0], 0)
+        self.assertEqual(self.m.failed_submissions(self.m.ledger()), 1)
+        code, _, err = self.submit(ok("S9"), theorem_id="T5")
+        self.assertEqual(code, 5)
+        self.assertIn("max_failed_submissions_per_run (1) reached", err)
+
     def test_timeout_recovered_from_history(self):
         now = time.time()
         history = [{"id": "other", "theorem_id": "T9", "created_at": iso(now), "status": "PENDING"},
@@ -163,13 +176,13 @@ class LostSubmitTests(Base):
         self.assertEqual(api.posts, 1)
         self.assertFalse(self.events("submitted"))
         self.assertEqual(self.events("result")[-1]["status"], "SUBMISSION_UNKNOWN")
-        self.assertEqual(self.m.submissions_used(self.m.ledger()), 1)
+        self.assertEqual(self.m.failed_submissions(self.m.ledger()), 1)
         # The agent tries again: refused before any upload.
         code, _, err = self.submit(api)
         self.assertEqual(code, 10)
         self.assertEqual(api.posts, 1)
-        # Another theorem may still be submitted, and the unknown one counts against the cap.
-        self.cfg["max_submissions_per_run"] = 1
+        # Another theorem may still be submitted, and the unknown one counts as failed.
+        self.cfg["max_failed_submissions_per_run"] = 1
         code, _, err = self.submit(FakeApi(post={"submission_id": "S2"}), theorem_id="T2")
         self.assertEqual(code, 5)
 
@@ -195,13 +208,13 @@ class LostSubmitTests(Base):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.events("result")[-1]["status"], "ACCEPTED")
 
-    def test_4xx_is_refused_not_counted(self):
+    def test_4xx_is_refused_and_counts_as_failed(self):
         api = FakeApi(post=self.m.ApiError("POST /verify -> HTTP 400: bad", 400))
         with self.assertRaises(RuntimeError):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.m.cmd_submit(api, self.cfg, argparse.Namespace(
                     file=str(self.sol), theorem_id="T1", proof_type="prove", explanation_file=None, poll_minutes=1))
-        self.assertEqual(self.m.submissions_used(self.m.ledger()), 0)
+        self.assertEqual(self.m.failed_submissions(self.m.ledger()), 1)
         self.assertEqual(self.events("submit_refused")[0]["theorem_id"], "T1")
         self.assertEqual(api.posts, 1)
 

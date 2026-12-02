@@ -14,7 +14,7 @@
   "allow_web": false,
   "max_skips_per_run": 10,
   "min_minutes_before_giving_up": 15,
-  "max_submissions_per_run": 3,
+  "max_failed_submissions_per_run": 10,
   "minutes_per_claim": 40,
   "build_timeout_minutes": 20,
   "allow_disproofs": true,

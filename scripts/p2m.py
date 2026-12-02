@@ -5,7 +5,7 @@ The agent drives everything through this script so that
   * the API key never has to appear in the agent's context or in logs,
   * the "only submit what compiles, sorry-free, standard axioms" rule is
     enforced in code rather than left to the prompt,
-  * dry-run mode and the per-run submission cap cannot be bypassed by the agent,
+  * dry-run mode and the per-run cap on failed submissions cannot be bypassed by the agent,
   * the only other write, an opt-in dead-end note in a mission discussion
     (`deadend`), is rate-limited, de-duplicated and templated in code.
 
@@ -85,7 +85,9 @@ DEFAULT_CONFIG = {
     # this many minutes (or half the claim's time budget, if smaller) have passed since the
     # claim's `fetch`, and at least one `p2m check` has built an attempt.
     "min_minutes_before_giving_up": 15,
-    "max_submissions_per_run": 3,
+    # Uploads that did not end ACCEPTED (rejected, errored, refused, verdict still pending or
+    # unknown): the run stops submitting after this many. Accepted proofs are not limited.
+    "max_failed_submissions_per_run": 10,
     "minutes_per_claim": 40,
     "allow_disproofs": True,
     "allow_sketches": True,
@@ -165,14 +167,18 @@ def load_config() -> dict:
     v = cfg.get("min_minutes_before_giving_up")
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
         die(f"autoprover.config.json: min_minutes_before_giving_up must be a non-negative number, got {v!r}")
-    cfg.pop("max_claims_per_run", None)  # removed setting: older configs may still have it; ignored
+    v = cfg.get("max_failed_submissions_per_run")
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        die(f"autoprover.config.json: max_failed_submissions_per_run must be a non-negative whole number, got {v!r}")
+    for old in ("max_claims_per_run", "max_submissions_per_run"):  # removed settings: older configs may still have them; ignored
+        cfg.pop(old, None)
     v = cfg["selection"].get("exclude_name_prefixes")
     if not isinstance(v, list) or not all(isinstance(p, str) for p in v):
         die(f"autoprover.config.json: selection.exclude_name_prefixes must be a list of strings, got {v!r}")
     # Environment overrides, set as cloud environment variables (e.g. AUTOPROVER_DRY_RUN for a test run).
     if os.environ.get("AUTOPROVER_DRY_RUN"):
         cfg["dry_run"] = os.environ["AUTOPROVER_DRY_RUN"].lower() in ("1", "true", "yes")
-    for key in ("max_submissions_per_run",):
+    for key in ("max_failed_submissions_per_run",):
         var = "AUTOPROVER_" + key.upper()
         env = os.environ.get(var, "").strip()
         if env:
@@ -681,7 +687,7 @@ def cmd_status(api: Api, cfg: dict, args) -> None:
         "claim_limit": cfg["claim_limit"],
         "max_skips_per_run": cfg["max_skips_per_run"],
         "min_minutes_before_giving_up": cfg["min_minutes_before_giving_up"],
-        "max_submissions_per_run": cfg["max_submissions_per_run"],
+        "max_failed_submissions_per_run": cfg["max_failed_submissions_per_run"],
         "discussion": cfg["discussion"],
         "max_comments_per_run": cfg["max_comments_per_run"],
         "run_id": run_id(),
@@ -1619,12 +1625,15 @@ def submission_attempts(events: list[dict]) -> dict[str, dict]:
     return out
 
 
-def submissions_used(events: list[dict]) -> int:
-    """Uploads counted against max_submissions_per_run: every upload that was (or may have
-    been) created, i.e. all but those refused outright."""
-    attempts = submission_attempts(events)
-    legacy = sum(1 for e in events if e.get("event") == "submitted" and not e.get("attempt_id"))
-    return legacy + sum(1 for a in attempts.values() if a["outcome"] != "refused")
+def failed_submissions(events: list[dict]) -> int:
+    """Uploads counted against max_failed_submissions_per_run: every upload in this run that did
+    not end ACCEPTED (rejected, errored, refused outright, verdict still pending or unknown)."""
+    done = [e for e in events if e.get("event") == "result" and e.get("status") == "ACCEPTED"]
+    ok_attempts = {e["attempt_id"] for e in done if e.get("attempt_id")}
+    ok_sids = {e["submission_id"] for e in done if e.get("submission_id")}
+    legacy = sum(1 for e in events if e.get("event") == "submitted" and not e.get("attempt_id")
+                 and e.get("submission_id") not in ok_sids)
+    return legacy + sum(1 for a in submission_attempts(events) if a not in ok_attempts)
 
 
 def resubmit_refusal(events: list[dict], theorem_id: str, sha256: str | None = None) -> str | None:
@@ -1653,8 +1662,8 @@ def cmd_submit(api: Api, cfg: dict, args) -> None:
         die("disproofs are disabled in autoprover.config.json")
     events = ledger()
     if not cfg["dry_run"]:
-        if submissions_used(events) >= cfg["max_submissions_per_run"]:
-            die(f"max_submissions_per_run ({cfg['max_submissions_per_run']}) reached", 5)
+        if failed_submissions(events) >= cfg["max_failed_submissions_per_run"]:
+            die(f"max_failed_submissions_per_run ({cfg['max_failed_submissions_per_run']}) reached", 5)
         why = resubmit_refusal(events, args.theorem_id)
         if why:
             die(why, 10)
@@ -1687,8 +1696,8 @@ def cmd_submit(api: Api, cfg: dict, args) -> None:
     if hashlib.sha256(data).hexdigest() != res["sha256"]:
         die("solution file changed after the gates ran; not submitting", 2)
     events = ledger()  # re-read: the gates took a while
-    if submissions_used(events) >= cfg["max_submissions_per_run"]:
-        die(f"max_submissions_per_run ({cfg['max_submissions_per_run']}) reached", 5)
+    if failed_submissions(events) >= cfg["max_failed_submissions_per_run"]:
+        die(f"max_failed_submissions_per_run ({cfg['max_failed_submissions_per_run']}) reached", 5)
     why = resubmit_refusal(events, args.theorem_id, res["sha256"])
     if why:
         die(why, 10)
@@ -1697,7 +1706,7 @@ def cmd_submit(api: Api, cfg: dict, args) -> None:
         form["explanation"] = explanation
     started = time.time()
     base = {**base, "attempt_id": uuid.uuid4().hex[:16], "started_at": now()}
-    # Logged before the upload, so a crash mid-upload still counts against the cap and
+    # Logged before the upload, so a crash mid-upload still counts as failed and
     # blocks a second upload of this theorem in this run.
     ledger_append({"event": "submit_started", **base})
     # The upload is sent exactly once: never retried, and recovery below only reads.
@@ -1720,7 +1729,7 @@ def cmd_submit(api: Api, cfg: dict, args) -> None:
         row, why = recover_upload(api, args.theorem_id, res["sha256"], started)
         if row is None:
             msg = (f"upload outcome unknown ({upload_error[:300]}); looking it up in the account's history "
-                   f"did not settle it ({why}). It counts against max_submissions_per_run. Do NOT resubmit "
+                   f"did not settle it ({why}). It counts against max_failed_submissions_per_run. Do NOT resubmit "
                    "this theorem in this run; `p2m followup` in a later run resolves it")
             ledger_append({"event": "result", **base, "status": "SUBMISSION_UNKNOWN", "error": msg[:2000]})
             print(json.dumps({**base, "status": "SUBMISSION_UNKNOWN", "error_message": msg}, indent=2))
@@ -2383,7 +2392,7 @@ EXIT_CODES = """exit codes:
   0  ok                       1  error (see the message)
   2  local gates failed       3  Prove2me credentials missing or rejected
   4  too many platform imports: skip this claim
-  5  max_submissions_per_run reached
+  5  max_failed_submissions_per_run reached
   6  usage no-go (stop the run as for a usage limit)
   7  usage unknown
   8  renew-key --strict failed

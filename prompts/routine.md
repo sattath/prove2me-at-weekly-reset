@@ -100,7 +100,7 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
    time. There is no cap on the number of claims: the run's job is to use the time and allowance
    left before the weekly reset. Keep starting claims until the usage check before a claim says
    no-go (it also ends the run shortly before the reset), `max_skips_per_run` claims have been
-   skipped, the submission cap is reached, `claim_limit` claims have been attempted (test run),
+   skipped, the failed-submission cap (`max_failed_submissions_per_run`) is reached, `claim_limit` claims have been attempted (test run),
    or the shortlist runs out.
 3. Test run (`test_run` is true in the config): the run exists to show that every stage works,
    Lean included. It attempts at most one claim (`claim_limit` 1). Pick the candidate you judge easiest. Even if you then judge it infeasible,
@@ -204,8 +204,8 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
      attempts, or adjectives like "elegant". No tactic-by-tactic transcript.
    - `p2m submit <theorem_id> <solution_file> [--proof-type disprove] --explanation-file
      .autoprover/expl_<slug>.md` (background + poll; it probes usage, re-runs every gate,
-     respects `dry_run` and the submission cap, and polls the verdict). Exit 5 = cap reached:
-     stop submitting. Exit 6 = usage no-go, nothing sent: `p2m record <theorem_id>
+     respects `dry_run` and the failed-submission cap, and polls the verdict). Exit 5 = that many
+     uploads in this run did not end ACCEPTED: stop submitting. Exit 6 = usage no-go, nothing sent: `p2m record <theorem_id>
      <theorem_name> --status USAGE_LIMIT --note "passed local checks; <reason>"`, then steps 3
      to 5 with that reason. Exit 9 = target no longer submittable: as for `check`. Exit 10 =
      do not upload this theorem again in this run (an earlier upload's outcome is unknown, it
@@ -239,14 +239,14 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
    line starting with the skip-rule letter, e.g. `(c) needs ...`. Every claim you started must end with a `submit` result or a `record`.
 
 Then move to the next claim. Stop when the usage check before a claim says no-go, after
-`max_skips_per_run` SKIPPED claims, when the submission cap is reached, after `claim_limit`
+`max_skips_per_run` SKIPPED claims, when the failed-submission cap is reached, after `claim_limit`
 attempted claims (test run), or when the shortlist runs out. There is no other cap on the
 number of claims.
 
 ## Step 3: summary
 
 `p2m summary --stop-reason "<why the run ended: e.g. shortlist exhausted / no candidates /
-usage limit / submission cap / error X>"`. This writes `logs/<run_id>.md`, `logs/<run_id>.jsonl`
+usage limit / failed-submission cap / error X>"`. This writes `logs/<run_id>.md`, `logs/<run_id>.jsonl`
 and, in dry run, `logs/<run_id>/` (the would-be submissions), and prints the markdown followed
 by one line `NOTIFY: <message or NONE>`. Every `p2m summary` call is followed by steps 4 and 5.
 
