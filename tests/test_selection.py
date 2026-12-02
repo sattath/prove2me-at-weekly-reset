@@ -127,6 +127,11 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual((logged[-1]["examined"], logged[-1]["dropped"]["excluded_prefix"]), (2, 1))
         lines = self.m.shortlist_lines(self.m.ledger())
         self.assertTrue(any("excluded prefix 1" in l for l in lines))
+        self.assertEqual([m["name"] for m in logged[-1]["missions_sampled"]], ["M1"])
+        self.assertEqual([(p["theorem_id"], p["reason"]) for p in logged[-1]["passed_over"]],
+                         [("OpenProblems.A", "excluded_prefix")])
+        self.assertTrue(any("missions/" in l and "2 open leaves" in l for l in lines))
+        self.assertTrue(any("OpenProblems.A" in l and "excluded prefix" in l for l in lines))
         self.assertIn("1 not reached", lines[1])
         self.assertTrue(any("Easy.B" in l for l in lines))
         tried = [*self.m.ledger(), {"event": "result", "theorem_id": "Easy.B"}]

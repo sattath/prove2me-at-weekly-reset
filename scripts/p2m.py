@@ -776,6 +776,9 @@ def _theorem_rows(api: Api, cfg: dict, env_rev: str) -> list[dict]:
     return rows
 
 
+FIELD_SAMPLE: list[dict] = []  # missions `_field_rows` sampled this call; logged by `candidates`
+
+
 def _field_rows(api: Api, sel: dict) -> list[dict]:
     """Open leaves of unfinished missions in the selected fields. A different sample of
     at most `missions_per_run` matching missions is examined each week."""
@@ -796,9 +799,13 @@ def _field_rows(api: Api, sel: dict) -> list[dict]:
     week = dt.date.today().isocalendar()
     random.Random(f"{week[0]}-{week[1]}").shuffle(missions)
     leaves = []
+    FIELD_SAMPLE.clear()
     for m in missions[: int(sel.get("missions_per_run", 30))]:
         root = m["main_theorem"]["theorem_id"]
-        for leaf in api.get(f"/theorems/{root}/open-leaves", limit=50).get("open_leaves", []):
+        open_leaves = api.get(f"/theorems/{root}/open-leaves", limit=50).get("open_leaves", [])
+        FIELD_SAMPLE.append({"mission_id": m.get("id"), "name": m.get("name"), "open_leaves": len(open_leaves),
+                             "of_matching": len(missions)})
+        for leaf in open_leaves:
             leaves.append({"theorem_id": leaf["theorem_id"], "theorem_name": leaf["theorem_name"],
                            "closability": leaf.get("closability", 0),
                            "_mission": f"field:{m.get('name', m.get('id'))}"})
@@ -849,33 +856,41 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
     dropped = {"attempted_before": 0, "excluded_prefix": 0, "not_open": 0, "other_environment": 0,
                "statement_too_long": 0, "flagged": 0}
     examined = 0
+    passed_over: list[dict] = []
+
+    def drop(r: dict, why: str) -> None:
+        dropped[why] += 1
+        if len(passed_over) < 300:
+            passed_over.append({"theorem_id": r["theorem_id"], "theorem_name": r.get("theorem_name"),
+                                "source": r.get("_source"), "reason": why})
+
     for r in _theorem_rows(api, cfg, env_rev):
         if len(out) >= sel["pool_size"]:
             break
         examined += 1
         if r["theorem_id"] in skip:
-            dropped["attempted_before"] += 1
+            drop(r, "attempted_before")
             continue
         if excluded and (r.get("theorem_name") or "").startswith(excluded):
-            dropped["excluded_prefix"] += 1
+            drop(r, "excluded_prefix")
             continue
         if "formal_statement" not in r or "mathlib_rev" not in r:
             r = {**api.get(f"/theorems/{r['theorem_id']}"), **{k: v for k, v in r.items() if k.startswith("_") or k == "closability"}}
         if r.get("status") != "Open" or r.get("deprecated_at"):
-            dropped["not_open"] += 1
+            drop(r, "not_open")
             continue
         if r.get("mathlib_rev") != env_rev:
-            dropped["other_environment"] += 1
+            drop(r, "other_environment")
             continue
         if len(r.get("formal_statement", "")) > sel["max_statement_chars"]:
-            dropped["statement_too_long"] += 1
+            drop(r, "statement_too_long")
             continue
         if sel["skip_flagged"]:
             audits = r.get("audits")
             if audits is None:
                 audits = api.get(f"/theorems/{r['theorem_id']}").get("audits", [])
             if any(a.get("decision") == "flag" for a in audits):
-                dropped["flagged"] += 1
+                drop(r, "flagged")
                 continue
         out.append({
             "theorem_id": r["theorem_id"],
@@ -889,7 +904,8 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
             "tags": r.get("tags", []),
         })
     # Kept in the run log, so a later look can see which claims the run passed over.
-    ledger_append({"event": "candidates", "examined": examined, "dropped": dropped, "candidates": [
+    ledger_append({"event": "candidates", "examined": examined, "dropped": dropped,
+                   "missions_sampled": list(FIELD_SAMPLE), "passed_over": passed_over, "candidates": [
         {k: c[k] for k in ("theorem_id", "theorem_name", "source", "closability", "statement_chars")}
         for c in out]})
     print(f"candidates: {len(out)} shortlisted of {examined} examined; passed over: "
@@ -2135,20 +2151,35 @@ def cmd_summary(api: Api | None, cfg: dict, args) -> None:
 
 
 def shortlist_lines(events: list[dict]) -> list[str]:
-    """Summary section: the shortlist `candidates` printed, and which of it was not reached."""
-    lists = [e.get("candidates") or [] for e in events if e.get("event") == "candidates"]
-    if not lists:
+    """Summary section: the shortlist `candidates` printed and which of it was not reached,
+    then the missions sampled from the fields and the theorems passed over (with why)."""
+    cands = [e for e in events if e.get("event") == "candidates"]
+    if not cands:
         return []
+    last = cands[-1]
+    shortlist = last.get("candidates") or []
     tried = {e.get("theorem_id") for e in events if e.get("event") in ("result", "fetched")}
-    rest = [c for c in lists[-1] if c.get("theorem_id") not in tried]
-    out = ["", f"## Shortlist ({len(lists[-1])} candidates, {len(rest)} not reached)", ""]
-    last = [e for e in events if e.get("event") == "candidates"][-1]
-    if "examined" in last:
-        why = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in (last.get("dropped") or {}).items() if v)
-        out += [f"Examined {last['examined']} theorems from the selection; passed over: {why or 'none'}.", ""]
+    rest = [c for c in shortlist if c.get("theorem_id") not in tried]
+    out = ["", f"## Shortlist ({len(shortlist)} candidates, {len(rest)} not reached)", ""]
     out += [f"- [{c.get('theorem_name')}](https://prove2.me/theorems/{c.get('theorem_id')}) "
             f"({c.get('source')}, closability {c.get('closability')}, {c.get('statement_chars')} chars)"
             for c in rest]
+    if "examined" in last:
+        why = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in (last.get("dropped") or {}).items() if v)
+        out += ["", f"Examined {last['examined']} theorems from the selection; passed over: {why or 'none'}."]
+    sample = last.get("missions_sampled") or []
+    if sample:
+        out += ["", f"### Missions sampled from your fields ({len(sample)} of "
+                f"{sample[0].get('of_matching', len(sample))} matching)", ""]
+        out += [f"- [{m.get('name')}](https://prove2.me/missions/{m.get('mission_id')}) "
+                f"({m.get('open_leaves')} open leaves)" for m in sample]
+    over = last.get("passed_over") or []
+    if over:
+        out += ["", f"### Passed over ({len(over)})", ""]
+        out += [f"- [{p.get('theorem_name')}](https://prove2.me/theorems/{p.get('theorem_id')}): "
+                f"{(p.get('reason') or '').replace('_', ' ')}" for p in over[:60]]
+        if len(over) > 60:
+            out += [f"- ... and {len(over) - 60} more (all listed in the .jsonl)"]
     return out
 
 
