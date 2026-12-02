@@ -26,6 +26,13 @@ def load_p2m():
 
 
 def mission(i, slug, status="Open"):
+    """A mission as Prove2me 0.14.0 lists it: a `goals` list and a mission `status`."""
+    return {"id": f"m{i}", "name": f"M{i}", "fields": [{"slug": slug}], "status": status,
+            "goals": [{"theorem_id": f"root{i}", "status": status}]}
+
+
+def old_mission(i, slug, status="Open"):
+    """A mission as Prove2me listed it before 0.14.0: a single `main_theorem`."""
     return {"id": f"m{i}", "name": f"M{i}", "fields": [{"slug": slug}],
             "main_theorem": {"theorem_id": f"root{i}", "status": status}}
 
@@ -136,6 +143,29 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(any("Easy.B" in l for l in lines))
         tried = [*self.m.ledger(), {"event": "result", "theorem_id": "Easy.B"}]
         self.assertIn("0 not reached", self.m.shortlist_lines(tried)[1])
+
+
+class GoalsTests(unittest.TestCase):
+    def setUp(self):
+        self.m = load_p2m()
+
+    def test_open_goals_new_and_old_shapes(self):
+        m = {"goals": [{"theorem_id": "a", "status": "Open"}, {"theorem_id": "b", "status": "Proved"},
+                       {"theorem_id": "c", "status": "Open", "deprecated_at": "2026-01-01"}]}
+        self.assertEqual(self.m.open_goal_ids(m), ["a"])
+        self.assertEqual(self.m.open_goal_ids(old_mission(1, "x")), ["root1"])
+        self.assertEqual(self.m.open_goal_ids(old_mission(1, "x", "Proved")), [])
+        self.assertEqual(self.m.open_goal_ids({"goals": []}), [])
+
+    def test_field_rows_use_every_open_goal_and_ask_for_open_missions(self):
+        multi = {**mission(1, "tcs"), "goals": [{"theorem_id": "g1", "status": "Open"},
+                                                 {"theorem_id": "g2", "status": "Open"}]}
+        api = FakeApi([multi, mission(2, "tcs", "Proved"), old_mission(3, "tcs")],
+                      {"g1": [leaf("A")], "g2": [leaf("B")], "root2": [leaf("C")], "root3": [leaf("D")]})
+        rows = self.m._field_rows(api, {**self.m.DEFAULT_CONFIG["selection"], "fields": ["tcs"]})
+        self.assertEqual(sorted(r["theorem_id"] for r in rows), ["A", "B", "D"])
+        self.assertTrue(all(p.get("status") == "Open" for path, p in api.calls if path == "/missions"))
+        self.assertEqual(sorted(m["open_leaves"] for m in self.m.FIELD_SAMPLE), [1, 2])
 
 
 class FieldsSnapshotTests(unittest.TestCase):

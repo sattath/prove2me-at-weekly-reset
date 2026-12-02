@@ -301,7 +301,8 @@ class Api:
                     headers["Authorization"] = "Bearer " + self.token()
                     req = urllib.request.Request(API + path, data=data, headers=headers, method=method)
                     continue
-                if retry and e.code in (429, 502, 503, 504) and attempt < 3:
+                # A GET is safe to resend; Prove2me answers some slow listings with HTTP 500.
+                if retry and (e.code in (429, 502, 503, 504) or (e.code == 500 and method == "GET")) and attempt < 3:
                     time.sleep(10 * (attempt + 1))
                     continue
                 raise ApiError(f"{method} {path} -> HTTP {e.code}: {text}", e.code) from None
@@ -748,13 +749,11 @@ def _theorem_rows(api: Api, cfg: dict, env_rev: str) -> list[dict]:
                     print(f"warning: mission {mid} not found", file=sys.stderr)
                     continue
                 m = found[mid]
-                root = (m.get("main_theorem") or {}).get("theorem_id")
-                if not root:
-                    continue
-                leaves = api.get(f"/theorems/{root}/open-leaves", limit=50)["open_leaves"]
-                for leaf in leaves:
-                    add({"theorem_id": leaf["theorem_id"], "theorem_name": leaf["theorem_name"]},
-                        f"mission:{m.get('name', mid)}", {"closability": leaf.get("closability", 0)})
+                for root in open_goal_ids(m):
+                    leaves = api.get(f"/theorems/{root}/open-leaves", limit=50)["open_leaves"]
+                    for leaf in leaves:
+                        add({"theorem_id": leaf["theorem_id"], "theorem_name": leaf["theorem_name"]},
+                            f"mission:{m.get('name', mid)}", {"closability": leaf.get("closability", 0)})
         elif source == "fields":
             for r in _field_rows(api, sel):
                 add(r, r.pop("_mission"), {"closability": r.get("closability", 0)})
@@ -776,6 +775,16 @@ def _theorem_rows(api: Api, cfg: dict, env_rev: str) -> list[dict]:
     return rows
 
 
+def open_goal_ids(m: dict) -> list[str]:
+    """Theorem ids of a mission's unresolved goals. Prove2me 0.14.0 (2026-12-01) replaced a
+    mission's single `main_theorem` with a `goals` list (at most 5); older responses still work."""
+    goals = m.get("goals")
+    if goals is None:
+        goals = [m["main_theorem"]] if m.get("main_theorem") else []
+    return [g["theorem_id"] for g in goals
+            if g.get("theorem_id") and g.get("status", "Open") == "Open" and not g.get("deprecated_at")]
+
+
 FIELD_SAMPLE: list[dict] = []  # missions `_field_rows` sampled this call; logged by `candidates`
 
 
@@ -788,11 +797,11 @@ def _field_rows(api: Api, sel: dict) -> list[dict]:
         return []
     missions, offset = [], 0
     while True:
-        page = api.get("/missions", limit=100, offset=offset)
+        page = api.get("/missions", status="Open", limit=100, offset=offset)
         batch = page.get("missions", [])
         missions += [m for m in batch
                      if wanted & {(f.get("slug") or "").lower() for f in m.get("fields") or []}
-                     and (m.get("main_theorem") or {}).get("status") == "Open"]
+                     and m.get("status", "Open") == "Open" and open_goal_ids(m)]
         offset += len(batch)
         if len(batch) < 100 or offset >= page.get("total", offset) or offset >= 20000:
             break
@@ -801,8 +810,8 @@ def _field_rows(api: Api, sel: dict) -> list[dict]:
     leaves = []
     FIELD_SAMPLE.clear()
     for m in missions[: int(sel.get("missions_per_run", 30))]:
-        root = m["main_theorem"]["theorem_id"]
-        open_leaves = api.get(f"/theorems/{root}/open-leaves", limit=50).get("open_leaves", [])
+        open_leaves = [leaf for root in open_goal_ids(m)
+                       for leaf in api.get(f"/theorems/{root}/open-leaves", limit=50).get("open_leaves", [])]
         FIELD_SAMPLE.append({"mission_id": m.get("id"), "name": m.get("name"), "open_leaves": len(open_leaves),
                              "of_matching": len(missions)})
         for leaf in open_leaves:
