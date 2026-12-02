@@ -124,7 +124,9 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual([c["theorem_id"] for c in json.loads(buf.getvalue())], ["Easy.B"])
         logged = [e for e in self.m.ledger() if e.get("event") == "candidates"]
         self.assertEqual([c["theorem_id"] for c in logged[-1]["candidates"]], ["Easy.B"])
+        self.assertEqual((logged[-1]["examined"], logged[-1]["dropped"]["excluded_prefix"]), (2, 1))
         lines = self.m.shortlist_lines(self.m.ledger())
+        self.assertTrue(any("excluded prefix 1" in l for l in lines))
         self.assertIn("1 not reached", lines[1])
         self.assertTrue(any("Easy.B" in l for l in lines))
         tried = [*self.m.ledger(), {"event": "result", "theorem_id": "Easy.B"}]

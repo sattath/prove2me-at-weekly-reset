@@ -76,10 +76,15 @@ DEFAULT_CONFIG = {
     # send data out that bypasses the environment's network allowlist. Turning it on also
     # needs the two tools on the routine; the run's self-check (`p2m safety`) enforces both.
     "allow_web": False,
-    # Claims actually attempted per run. A claim judged out of reach before any real work
-    # (SKIPPED) does not count; at most `max_skips_per_run` such skips per run.
-    "max_claims_per_run": 3,
+    # No cap on the number of claims: a run keeps starting claims while the usage gate allows
+    # it (caps, and the pre-reset window: the last claim ends reset_buffer_minutes before the
+    # reset), until the shortlist runs out. A test run attempts at most one claim.
+    # Claims judged out of reach before any real work (SKIPPED): at most this many per run.
     "max_skips_per_run": 10,
+    # Minimum effort before GAVE_UP / OUT_OF_TIME: `p2m record` refuses them (exit 11) until
+    # this many minutes (or half the claim's time budget, if smaller) have passed since the
+    # claim's `fetch`, and at least one `p2m check` has built an attempt.
+    "min_minutes_before_giving_up": 15,
     "max_submissions_per_run": 3,
     "minutes_per_claim": 40,
     "allow_disproofs": True,
@@ -157,13 +162,17 @@ def load_config() -> dict:
     v = cfg.get("max_skips_per_run")
     if isinstance(v, bool) or not isinstance(v, int) or v < 0:
         die(f"autoprover.config.json: max_skips_per_run must be a non-negative whole number, got {v!r}")
+    v = cfg.get("min_minutes_before_giving_up")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        die(f"autoprover.config.json: min_minutes_before_giving_up must be a non-negative number, got {v!r}")
+    cfg.pop("max_claims_per_run", None)  # removed setting: older configs may still have it; ignored
     v = cfg["selection"].get("exclude_name_prefixes")
     if not isinstance(v, list) or not all(isinstance(p, str) for p in v):
         die(f"autoprover.config.json: selection.exclude_name_prefixes must be a list of strings, got {v!r}")
     # Environment overrides, set as cloud environment variables (e.g. AUTOPROVER_DRY_RUN for a test run).
     if os.environ.get("AUTOPROVER_DRY_RUN"):
         cfg["dry_run"] = os.environ["AUTOPROVER_DRY_RUN"].lower() in ("1", "true", "yes")
-    for key in ("max_claims_per_run", "max_submissions_per_run"):
+    for key in ("max_submissions_per_run",):
         var = "AUTOPROVER_" + key.upper()
         env = os.environ.get(var, "").strip()
         if env:
@@ -176,7 +185,7 @@ def load_config() -> dict:
     # Applied last, so no environment variable can turn a test run live.
     if cfg.get("test_run") is True:
         cfg["dry_run"] = True
-        cfg["max_claims_per_run"] = min(cfg["max_claims_per_run"], 1)
+    cfg["claim_limit"] = 1 if cfg.get("test_run") is True else None  # derived, not a setting
     return cfg
 
 
@@ -668,8 +677,9 @@ def cmd_status(api: Api, cfg: dict, args) -> None:
         "local_env_matches_default": local_rev == default["mathlib_rev"],
         "dry_run": cfg["dry_run"],
         "allow_web": cfg.get("allow_web") is True,
-        "max_claims_per_run": cfg["max_claims_per_run"],
+        "claim_limit": cfg["claim_limit"],
         "max_skips_per_run": cfg["max_skips_per_run"],
+        "min_minutes_before_giving_up": cfg["min_minutes_before_giving_up"],
         "max_submissions_per_run": cfg["max_submissions_per_run"],
         "discussion": cfg["discussion"],
         "max_comments_per_run": cfg["max_comments_per_run"],
@@ -835,24 +845,37 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
     skip |= {e["theorem_id"] for e in ledger() if e.get("event") == "result"}
     excluded = tuple(sel.get("exclude_name_prefixes") or ())
     out = []
+    # Why rows were passed over, logged with the shortlist so an empty or short one can be explained.
+    dropped = {"attempted_before": 0, "excluded_prefix": 0, "not_open": 0, "other_environment": 0,
+               "statement_too_long": 0, "flagged": 0}
+    examined = 0
     for r in _theorem_rows(api, cfg, env_rev):
         if len(out) >= sel["pool_size"]:
             break
+        examined += 1
         if r["theorem_id"] in skip:
+            dropped["attempted_before"] += 1
             continue
         if excluded and (r.get("theorem_name") or "").startswith(excluded):
+            dropped["excluded_prefix"] += 1
             continue
         if "formal_statement" not in r or "mathlib_rev" not in r:
             r = {**api.get(f"/theorems/{r['theorem_id']}"), **{k: v for k, v in r.items() if k.startswith("_") or k == "closability"}}
-        if r.get("status") != "Open" or r.get("deprecated_at") or r.get("mathlib_rev") != env_rev:
+        if r.get("status") != "Open" or r.get("deprecated_at"):
+            dropped["not_open"] += 1
+            continue
+        if r.get("mathlib_rev") != env_rev:
+            dropped["other_environment"] += 1
             continue
         if len(r.get("formal_statement", "")) > sel["max_statement_chars"]:
+            dropped["statement_too_long"] += 1
             continue
         if sel["skip_flagged"]:
             audits = r.get("audits")
             if audits is None:
                 audits = api.get(f"/theorems/{r['theorem_id']}").get("audits", [])
             if any(a.get("decision") == "flag" for a in audits):
+                dropped["flagged"] += 1
                 continue
         out.append({
             "theorem_id": r["theorem_id"],
@@ -866,9 +889,11 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
             "tags": r.get("tags", []),
         })
     # Kept in the run log, so a later look can see which claims the run passed over.
-    ledger_append({"event": "candidates", "candidates": [
+    ledger_append({"event": "candidates", "examined": examined, "dropped": dropped, "candidates": [
         {k: c[k] for k in ("theorem_id", "theorem_name", "source", "closability", "statement_chars")}
         for c in out]})
+    print(f"candidates: {len(out)} shortlisted of {examined} examined; passed over: "
+          + (", ".join(f"{k} {v}" for k, v in dropped.items() if v) or "none"), file=sys.stderr)
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
 
@@ -1759,8 +1784,43 @@ def cmd_followup(api: Api, cfg: dict, args) -> None:
     print(json.dumps({"followed_up": report, "not_looked_up": skipped}, indent=2, ensure_ascii=False))
 
 
+GIVE_UP_STATUSES = ("GAVE_UP", "OUT_OF_TIME")
+
+
+def give_up_effort(cfg: dict, theorem_id: str, events: list[dict], now_s: float) -> dict:
+    """Effort spent on this claim so far, and whether it is enough to record GAVE_UP or
+    OUT_OF_TIME: minutes since its latest `fetch` (the claim's start) at least
+    min(min_minutes_before_giving_up, half the claim's budget), and at least one `check`."""
+    start_i = max((i for i, e in enumerate(events)
+                   if e.get("event") == "fetched" and e.get("theorem_id") == theorem_id), default=None)
+    budget = float(cfg["minutes_per_claim"])
+    for e in events[:start_i] if start_i is not None else events:
+        d = e.get("decision") or {}
+        if e.get("event") == "usage" and d.get("mode") == "start-claim" and d.get("go"):
+            budget = float(d.get("claim_budget_minutes") or budget)
+    need = min(float(cfg["min_minutes_before_giving_up"]), budget / 2)
+    if start_i is None:
+        return {"ok": need <= 0, "minutes_spent": None, "minimum_minutes": need, "checks": 0,
+                "reason": "no `p2m fetch` of this theorem in this run"}
+    spent = (now_s - (_epoch(events[start_i].get("time")) or now_s)) / 60
+    checks = sum(1 for e in events[start_i:] if e.get("event") == "check" and e.get("theorem_id") == theorem_id)
+    ok = spent >= need and (checks >= 1 or need <= 0)
+    reason = "" if ok else (f"only {spent:.0f} of the required {need:g} minutes spent" if spent < need
+                            else "no `p2m check` of an attempt yet")
+    return {"ok": ok, "minutes_spent": round(spent, 1), "minimum_minutes": need, "checks": checks,
+            "reason": reason}
+
+
 def cmd_record(api: Api, cfg: dict, args) -> None:
-    """Record a claim the agent gave up on (no submission), with a short reason."""
+    """Record a claim the agent gave up on (no submission), with a short reason.
+    GAVE_UP / OUT_OF_TIME need a minimum effort first (exit 11 otherwise, nothing recorded)."""
+    if args.status in GIVE_UP_STATUSES:
+        eff = give_up_effort(cfg, args.theorem_id, ledger(), time.time())
+        if not eff["ok"]:
+            print(json.dumps({"recorded": False, **eff}, indent=2))
+            die(f"too early to record {args.status}: {eff['reason']}. Keep working on this claim "
+                "(another route, helper lemmas, a sketch, a disproof search), or record SKIPPED "
+                "only if a skip rule applies", code=11)
     ledger_append({"event": "result", "theorem_id": args.theorem_id, "theorem_name": args.theorem_name,
                    "status": args.status, "note": args.note})
     print("recorded")
@@ -2082,6 +2142,10 @@ def shortlist_lines(events: list[dict]) -> list[str]:
     tried = {e.get("theorem_id") for e in events if e.get("event") in ("result", "fetched")}
     rest = [c for c in lists[-1] if c.get("theorem_id") not in tried]
     out = ["", f"## Shortlist ({len(lists[-1])} candidates, {len(rest)} not reached)", ""]
+    last = [e for e in events if e.get("event") == "candidates"][-1]
+    if "examined" in last:
+        why = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in (last.get("dropped") or {}).items() if v)
+        out += [f"Examined {last['examined']} theorems from the selection; passed over: {why or 'none'}.", ""]
     out += [f"- [{c.get('theorem_name')}](https://prove2.me/theorems/{c.get('theorem_id')}) "
             f"({c.get('source')}, closability {c.get('closability')}, {c.get('statement_chars')} chars)"
             for c in rest]

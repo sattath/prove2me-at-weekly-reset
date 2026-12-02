@@ -91,17 +91,17 @@ class DecisionTests(Base):
 
     def test_test_run_config(self):
         self.config.write_text(json.dumps({"minutes_per_claim": 40, "test_run": True,
-                                           "dry_run": False, "max_claims_per_run": 3}))
+                                           "dry_run": False, "max_claims_per_run": 3}))  # removed key: ignored
         rc, out = self.usage(reset_min=30 * 60)
         self.assertEqual((rc, out["claim_budget_minutes"]), (0, 40))  # window ignored
         rc, out = self.usage(reset_min=30 * 60, week=0.85)
         self.assertEqual((rc, out["decision"]["kind"]), (6, "limit"))  # caps still apply
         code = ("import importlib.util,json,sys;s=importlib.util.spec_from_file_location('p',sys.argv[1]);"
                 "m=importlib.util.module_from_spec(s);s.loader.exec_module(m);c=m.load_config();"
-                "print(json.dumps([c['dry_run'],c['max_claims_per_run']]))")
+                "print(json.dumps([c['dry_run'],c['claim_limit'],'max_claims_per_run' in c]))")
         p = subprocess.run([sys.executable, "-c", code, str(P2M)], capture_output=True, text=True,
-                           env={**self.env, "AUTOPROVER_DRY_RUN": "false", "AUTOPROVER_MAX_CLAIMS_PER_RUN": "5"})
-        self.assertEqual(json.loads(p.stdout), [True, 1])  # no env var can make a test run live
+                           env={**self.env, "AUTOPROVER_DRY_RUN": "false"})
+        self.assertEqual(json.loads(p.stdout), [True, 1, False])  # no env var can make a test run live
 
     def test_safety_allow_web(self):
         rc, out, _ = self.p2m("safety")

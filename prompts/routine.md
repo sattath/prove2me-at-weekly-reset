@@ -1,8 +1,9 @@
 # prove2me-at-weekly-reset: unattended run
 
 You are running unattended on a fresh machine. No human will answer questions, so never ask
-for input or wait for one. Your job: try to prove (or disprove) a few open Prove2me claims in
-Lean 4, submit only what passes the local gates, log everything, and stop cleanly.
+for input or wait for one. Your job: try to prove (or disprove) open Prove2me claims in Lean 4,
+as many as the time and allowance left before the weekly reset permit, submit only what passes
+the local gates, log everything, and stop cleanly.
 
 Paths: `AUTOPROVER_DATA` is the user's private data repo (`autoprover.config.json`, `logs/`);
 work from its root. `AUTOPROVER_TOOL` is the clone of the tool repo. Workspace `WS` =
@@ -77,8 +78,9 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
      rejected: paste a fresh key into the PROVE2ME_CREDENTIALS environment variable"`, do steps 4 and 5, stop.
    - `1`: Lean not ready. Rerun once; if it fails again, summary with stop reason
      "Lean/Mathlib setup failed: <last log line>", steps 4 and 5, stop.
-3. `p2m status`. Note `dry_run`, the caps, and `run_id`. Read `autoprover.config.json` for
-   `max_claims_per_run`, `max_skips_per_run`, `minutes_per_claim`, `allow_disproofs`, `allow_sketches` (env
+3. `p2m status`. Note `dry_run`, `claim_limit` (1 in a test run, otherwise none), the caps,
+   `min_minutes_before_giving_up` and `run_id`. Read `autoprover.config.json` for
+   `max_skips_per_run`, `minutes_per_claim`, `allow_disproofs`, `allow_sketches` (env
    overrides shown by `status` win).
 4. Earlier runs' logs are already in `logs/` (this repo); `candidates` skips the claims they
    attempted.
@@ -95,10 +97,13 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
    reason "no eligible candidates", steps 4 and 5, stop.
 2. Order the shortlist, preferring short `statement_chars`, high `closability`, few
    `platform_imports`, and statements you can see a route to. Work through it one claim at a
-   time until `max_claims_per_run` claims have been attempted (SKIPPED claims do not count; see
-   step 2.2), `max_skips_per_run` claims have been skipped, or the shortlist runs out.
+   time. There is no cap on the number of claims: the run's job is to use the time and allowance
+   left before the weekly reset. Keep starting claims until the usage check before a claim says
+   no-go (it also ends the run shortly before the reset), `max_skips_per_run` claims have been
+   skipped, the submission cap is reached, `claim_limit` claims have been attempted (test run),
+   or the shortlist runs out.
 3. Test run (`test_run` is true in the config): the run exists to show that every stage works,
-   Lean included. Pick the candidate you judge easiest. Even if you then judge it infeasible,
+   Lean included. It attempts at most one claim (`claim_limit` 1). Pick the candidate you judge easiest. Even if you then judge it infeasible,
    compile at least one Lean file before recording it (its fetched statement, or a scratch file
    with `import Mathlib` and `example : 2 + 2 = 4 := by norm_num`, via `lake env lean`), and say
    in the record note whether Lean compiled.
@@ -135,8 +140,11 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
    (a) the claim is a recognised open research problem (say which, and its source);
    (b) a discussion comment shows someone else is working on it (step 2.1);
    (c) any proof needs substantial infrastructure absent from Mathlib and the platform (e.g. a
-   machine model with runtime proofs, or a whole theory), and the note names that missing piece.
+   machine model with runtime proofs, or a whole theory), and the note names that missing piece;
+   (d) the tool cannot set the claim up (exit 4 from `fetch` or `mirror`), and the note quotes the error.
    "Hard" or "long" alone is not a reason to skip: otherwise make a real attempt (source, Lean).
+   Once you start a real attempt, commit to it: GAVE_UP and OUT_OF_TIME need a minimum effort
+   (step 2.8), so a claim is either skipped up front under (a) to (d) or worked on properly.
    Read previous failed submissions' errors and do
    not repeat their approach. To read an earlier attempt's Lean source, run
    `p2m solution <submission_id>` with an id from `previous_submissions` (read-only).
@@ -207,8 +215,16 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
    - A `SERVER_ERROR` result is a Prove2me infrastructure fault, not a proof failure: do not
      debug or resubmit the proof and do not post a dead-end note. A later run may retry it.
    - On `CE`/`WA`/`FAILED` with time left, you may fix and resubmit once; otherwise record.
-8. Giving up (no proof, out of time, statement looks ill-posed, too many imports, exit 4 from
-   `fetch`/`mirror`): if it is GAVE_UP or OUT_OF_TIME after real Lean work and `discussion`
+8. Giving up (no proof, out of time, statement looks ill-posed, too many imports).
+   Minimum effort first: `p2m record --status GAVE_UP` or `OUT_OF_TIME` is refused (exit 11,
+   nothing recorded) until `min_minutes_before_giving_up` minutes (or half the claim's budget, if
+   smaller) have passed since this claim's `fetch` and at least one `p2m check` has built an
+   attempt. Use that time for real work, in this order of preference: look for a counterexample
+   (small cases, edge cases); try a different proof route or a different source; prove the
+   pieces as helper lemmas and check which step fails; try a sketch onto existing platform
+   theorems. Do not wait out the clock: each minute should be Lean work. On exit 11, carry on
+   with the claim; never retry `record` in a loop. Exit 4 from `fetch`/`mirror` is skip rule (d).
+   If it is GAVE_UP or OUT_OF_TIME after real Lean work and `discussion`
    in `p2m status` is `deadends`, first run `p2m deadend <theorem_id> --route "<what was
    tried>" --stuck "<exact point and reason it got stuck>" [--missing "<missing lemma or
    Mathlib gap, if identified>"] [--source "<reference used>"] [--submission <failed id>]`.
@@ -222,13 +238,14 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
    and why each failed>. Next: <the most promising next step and source>.` For SKIPPED, one
    line starting with the skip-rule letter, e.g. `(c) needs ...`. Every claim you started must end with a `submit` result or a `record`.
 
-Then move to the next claim. Stop after `max_claims_per_run` attempted (not SKIPPED) claims,
-after `max_skips_per_run` SKIPPED claims, or when the shortlist runs out; the usage and time
-checks above still apply to every claim.
+Then move to the next claim. Stop when the usage check before a claim says no-go, after
+`max_skips_per_run` SKIPPED claims, when the submission cap is reached, after `claim_limit`
+attempted claims (test run), or when the shortlist runs out. There is no other cap on the
+number of claims.
 
 ## Step 3: summary
 
-`p2m summary --stop-reason "<why the run ended: e.g. finished 3 claims / no candidates /
+`p2m summary --stop-reason "<why the run ended: e.g. shortlist exhausted / no candidates /
 usage limit / submission cap / error X>"`. This writes `logs/<run_id>.md`, `logs/<run_id>.jsonl`
 and, in dry run, `logs/<run_id>/` (the would-be submissions), and prints the markdown followed
 by one line `NOTIFY: <message or NONE>`. Every `p2m summary` call is followed by steps 4 and 5.
