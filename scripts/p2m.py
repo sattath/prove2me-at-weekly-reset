@@ -78,9 +78,11 @@ DEFAULT_CONFIG = {
     "allow_web": False,
     # No cap on the number of claims: a run keeps starting claims while the usage gate allows
     # it (caps, and the pre-reset window: the last claim ends reset_buffer_minutes before the
-    # reset), until the shortlist runs out. A test run attempts at most one claim.
-    # Claims judged out of reach before any real work (SKIPPED): at most this many per run.
-    "max_skips_per_run": 10,
+    # reset), refilling the shortlist until a refill comes back empty. A test run attempts at
+    # most one claim.
+    # Claims judged out of reach before any real work (SKIPPED): the run stops after this many
+    # in a row (a claim that got a real attempt resets the count).
+    "max_consecutive_skips": 10,
     # Minimum effort before GAVE_UP / OUT_OF_TIME: `p2m record` refuses them (exit 11) until
     # this many minutes (or half the claim's time budget, if smaller) have passed since the
     # claim's `fetch`, and at least one `p2m check` has built an attempt.
@@ -161,16 +163,16 @@ def load_config() -> dict:
     if isinstance(v, bool) or not isinstance(v, int) or v < 0:
         die(f"autoprover.config.json: max_comments_per_run must be a non-negative whole number, got {v!r}")
     cfg["max_comments_per_run"] = min(v, HARD_MAX_COMMENTS_PER_RUN)
-    v = cfg.get("max_skips_per_run")
+    v = cfg.get("max_consecutive_skips")
     if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-        die(f"autoprover.config.json: max_skips_per_run must be a non-negative whole number, got {v!r}")
+        die(f"autoprover.config.json: max_consecutive_skips must be a non-negative whole number, got {v!r}")
     v = cfg.get("min_minutes_before_giving_up")
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
         die(f"autoprover.config.json: min_minutes_before_giving_up must be a non-negative number, got {v!r}")
     v = cfg.get("max_failed_submissions_per_run")
     if isinstance(v, bool) or not isinstance(v, int) or v < 0:
         die(f"autoprover.config.json: max_failed_submissions_per_run must be a non-negative whole number, got {v!r}")
-    for old in ("max_claims_per_run", "max_submissions_per_run"):  # removed settings: older configs may still have them; ignored
+    for old in ("max_claims_per_run", "max_submissions_per_run", "max_skips_per_run"):  # removed settings: older configs may still have them; ignored
         cfg.pop(old, None)
     v = cfg["selection"].get("exclude_name_prefixes")
     if not isinstance(v, list) or not all(isinstance(p, str) for p in v):
@@ -685,7 +687,8 @@ def cmd_status(api: Api, cfg: dict, args) -> None:
         "dry_run": cfg["dry_run"],
         "allow_web": cfg.get("allow_web") is True,
         "claim_limit": cfg["claim_limit"],
-        "max_skips_per_run": cfg["max_skips_per_run"],
+        "max_consecutive_skips": cfg["max_consecutive_skips"],
+        "test_reset_at": os.environ.get("AUTOPROVER_TEST_RESET_AT") or None,
         "min_minutes_before_giving_up": cfg["min_minutes_before_giving_up"],
         "max_failed_submissions_per_run": cfg["max_failed_submissions_per_run"],
         "discussion": cfg["discussion"],
@@ -723,7 +726,7 @@ lean_lib «AutoproverCheck» where
     print(json.dumps({"toolchain": env["toolchain"], "mathlib_rev": env["mathlib_rev"]}))
 
 
-def _theorem_rows(api: Api, cfg: dict, env_rev: str) -> list[dict]:
+def _theorem_rows(api: Api, cfg: dict, env_rev: str, batches: int = 1) -> list[dict]:
     sel = cfg["selection"]
     rows: list[dict] = []
     seen: set[str] = set()
@@ -761,7 +764,7 @@ def _theorem_rows(api: Api, cfg: dict, env_rev: str) -> list[dict]:
                         add({"theorem_id": leaf["theorem_id"], "theorem_name": leaf["theorem_name"]},
                             f"mission:{m.get('name', mid)}", {"closability": leaf.get("closability", 0)})
         elif source == "fields":
-            for r in _field_rows(api, sel):
+            for r in _field_rows(api, sel, batches):
                 add(r, r.pop("_mission"), {"closability": r.get("closability", 0)})
         elif source == "search":
             if sel.get("fields"):
@@ -794,13 +797,18 @@ def open_goal_ids(m: dict) -> list[str]:
 FIELD_SAMPLE: list[dict] = []  # missions `_field_rows` sampled this call; logged by `candidates`
 
 
-def _field_rows(api: Api, sel: dict) -> list[dict]:
-    """Open leaves of unfinished missions in the selected fields. A different sample of
-    at most `missions_per_run` matching missions is examined each week."""
-    import random
-    wanted = {f.lower() for f in sel.get("fields") or []}
-    if not wanted:
-        return []
+MISSIONS_CACHE_S = 6 * 3600  # listing every mission takes minutes; refills in a run reuse it
+
+
+def _field_missions(api: Api, wanted: set[str]) -> list[dict]:
+    """Open missions with an unresolved goal in the wanted fields (cached for a few hours)."""
+    cache = STATE / "field_missions.json"
+    try:
+        c = json.loads(cache.read_text())
+        if c.get("fields") == sorted(wanted) and time.time() - c.get("time", 0) < MISSIONS_CACHE_S:
+            return c["missions"]
+    except (OSError, ValueError):
+        pass
     missions, offset = [], 0
     while True:
         page = api.get("/missions", status="Open", limit=100, offset=offset)
@@ -811,11 +819,28 @@ def _field_rows(api: Api, sel: dict) -> list[dict]:
         offset += len(batch)
         if len(batch) < 100 or offset >= page.get("total", offset) or offset >= 20000:
             break
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"fields": sorted(wanted), "time": time.time(), "missions": missions}))
+    except OSError:
+        pass
+    return missions
+
+
+def _field_rows(api: Api, sel: dict, batches: int = 1) -> list[dict]:
+    """Open leaves of unfinished missions in the selected fields. A different sample of
+    `missions_per_run` matching missions is examined each week; the n-th shortlist of a run
+    (a refill) examines n times as many."""
+    import random
+    wanted = {f.lower() for f in sel.get("fields") or []}
+    if not wanted:
+        return []
+    missions = list(_field_missions(api, wanted))
     week = dt.date.today().isocalendar()
     random.Random(f"{week[0]}-{week[1]}").shuffle(missions)
     leaves = []
     FIELD_SAMPLE.clear()
-    for m in missions[: int(sel.get("missions_per_run", 30))]:
+    for m in missions[: int(sel.get("missions_per_run", 30)) * max(1, batches)]:
         open_leaves = [leaf for root in open_goal_ids(m)
                        for leaf in api.get(f"/theorems/{root}/open-leaves", limit=50).get("open_leaves", [])]
         FIELD_SAMPLE.append({"mission_id": m.get("id"), "name": m.get("name"), "open_leaves": len(open_leaves),
@@ -864,11 +889,18 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
     sel = cfg["selection"]
     env_rev = next(e for e in api.get("/environments")["environments"] if e["is_default"])["mathlib_rev"]
     skip = previously_attempted() if sel["skip_attempted_by_me"] else set()
-    skip |= {e["theorem_id"] for e in ledger() if e.get("event") == "result"}
+    events = ledger()
+    skip |= {e["theorem_id"] for e in events if e.get("event") == "result"}
+    # A refill (a later call in the same run) leaves out every claim already offered in this
+    # run and widens the fields' mission sample by another `missions_per_run` missions.
+    earlier = [e for e in events if e.get("event") == "candidates"]
+    offered = {c["theorem_id"] for e in earlier for c in e.get("candidates") or [] if c.get("theorem_id")}
+    skip |= offered
+    batches = len(earlier) + 1
     excluded = tuple(sel.get("exclude_name_prefixes") or ())
     out = []
     # Why rows were passed over, logged with the shortlist so an empty or short one can be explained.
-    dropped = {"attempted_before": 0, "excluded_prefix": 0, "not_open": 0, "other_environment": 0,
+    dropped = {"offered_earlier_this_run": 0, "attempted_before": 0, "excluded_prefix": 0, "not_open": 0, "other_environment": 0,
                "statement_too_long": 0, "flagged": 0}
     examined = 0
     passed_over: list[dict] = []
@@ -879,10 +911,13 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
             passed_over.append({"theorem_id": r["theorem_id"], "theorem_name": r.get("theorem_name"),
                                 "source": r.get("_source"), "reason": why})
 
-    for r in _theorem_rows(api, cfg, env_rev):
+    for r in _theorem_rows(api, cfg, env_rev, batches):
         if len(out) >= sel["pool_size"]:
             break
         examined += 1
+        if r["theorem_id"] in offered:
+            drop(r, "offered_earlier_this_run")
+            continue
         if r["theorem_id"] in skip:
             drop(r, "attempted_before")
             continue
@@ -919,11 +954,11 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
             "tags": r.get("tags", []),
         })
     # Kept in the run log, so a later look can see which claims the run passed over.
-    ledger_append({"event": "candidates", "examined": examined, "dropped": dropped,
+    ledger_append({"event": "candidates", "batch": batches, "examined": examined, "dropped": dropped,
                    "missions_sampled": list(FIELD_SAMPLE), "passed_over": passed_over, "candidates": [
         {k: c[k] for k in ("theorem_id", "theorem_name", "source", "closability", "statement_chars")}
         for c in out]})
-    print(f"candidates: {len(out)} shortlisted of {examined} examined; passed over: "
+    print(f"candidates (shortlist {batches} of this run): {len(out)} shortlisted of {examined} examined; passed over: "
           + (", ".join(f"{k} {v}" for k, v in dropped.items() if v) or "none"), file=sys.stderr)
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
@@ -1411,6 +1446,25 @@ def refuse_stale(res: dict, via: str) -> None:
         "abandon this claim (already recorded as TARGET_CHANGED) and move on", 9)
 
 
+# Prove2me's soundness guard rejects "custom syntax/elaborator registration". Tested on
+# 2026-12-02 (data repo experiments/): syntax, macro_rules, elab and macro are rejected;
+# notation, local notation and infixl are accepted. elab_rules and declare_syntax_cat are the
+# same kind of command (assumed rejected, not tested).
+META_COMMANDS = ("syntax", "macro_rules", "macro", "elab_rules", "elab", "declare_syntax_cat")
+_META_RE = re.compile(r"^[ \t]*(?:@\[[^\]]*\][ \t]*)?(?:(?:private|protected|scoped|local|"
+                      r"noncomputable|partial|unsafe)[ \t]+)*(" + "|".join(META_COMMANDS) + r")\b", re.M)
+
+
+def metaprogramming_problems(code: str) -> list[str]:
+    """Commands Prove2me's soundness guard rejects (comments already removed from `code`)."""
+    found = sorted({m.group(1) for m in _META_RE.finditer(code)})
+    if not found:
+        return []
+    return [f"uses {', '.join('`' + k + '`' for k in found)}: Prove2me rejects custom syntax/elaborator "
+            "registration (syntax, macro, macro_rules, elab). Inline the tactic steps instead; "
+            "`notation` and `infix` are allowed"]
+
+
 def gate(api: Api | None, cfg: dict, theorem_id: str, sol: Path, proof_type: str) -> dict:
     """All local checks a solution must pass before it may be submitted."""
     t = api.get(f"/theorems/{theorem_id}")
@@ -1434,6 +1488,7 @@ def gate(api: Api | None, cfg: dict, theorem_id: str, sol: Path, proof_type: str
         problems.append("contains `sorry`/`admit`")
     if re.search(r"\baxiom\b", code):  # also `private axiom`, `@[simp] axiom`
         problems.append("declares an `axiom`")
+    problems += metaprogramming_problems(code)
     imports = platform_imports(code)
     if f"Theorems.Thm_{slug(name)}" in imports:
         problems.append("imports its own target theorem")
@@ -2013,6 +2068,12 @@ def usage_decision(u: dict, cfg: dict, mode: str = "continue", ignore_window: bo
     if cfg.get("stop_on_overage", True) and u.get("is_using_overage"):
         return no("overage", "Claude account is using paid overage (extra usage)")
     mtr = _minutes_until((u.get("seven_day") or {}).get("resets_at"))
+    test_reset = os.environ.get("AUTOPROVER_TEST_RESET_AT", "").strip()
+    if test_reset:  # rehearsals: a pretend weekly reset time for the window rule only
+        mtr = _minutes_until(test_reset)
+        if mtr is None:
+            return no("unknown", f"AUTOPROVER_TEST_RESET_AT is not a time: {test_reset!r}")
+        info["test_reset_at"] = test_reset
     if mtr is not None:
         info["minutes_to_reset"] = round(mtr, 1)
     for name in ("five_hour", "seven_day"):
@@ -2175,16 +2236,18 @@ def shortlist_lines(events: list[dict]) -> list[str]:
     if not cands:
         return []
     last = cands[-1]
-    shortlist = last.get("candidates") or []
+    shortlist = [c for e in cands for c in e.get("candidates") or []]  # every refill of the run
     tried = {e.get("theorem_id") for e in events if e.get("event") in ("result", "fetched")}
     rest = [c for c in shortlist if c.get("theorem_id") not in tried]
-    out = ["", f"## Shortlist ({len(shortlist)} candidates, {len(rest)} not reached)", ""]
+    lists = f" in {len(cands)} shortlists" if len(cands) > 1 else ""
+    out = ["", f"## Shortlist ({len(shortlist)} candidates{lists}, {len(rest)} not reached)", ""]
     out += [f"- [{c.get('theorem_name')}](https://prove2.me/theorems/{c.get('theorem_id')}) "
             f"({c.get('source')}, closability {c.get('closability')}, {c.get('statement_chars')} chars)"
             for c in rest]
     if "examined" in last:
         why = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in (last.get("dropped") or {}).items() if v)
-        out += ["", f"Examined {last['examined']} theorems from the selection; passed over: {why or 'none'}."]
+        out += ["", f"Examined {last['examined']} theorems from the selection"
+                + (" for the last shortlist" if len(cands) > 1 else "") + f"; passed over: {why or 'none'}."]
     sample = last.get("missions_sampled") or []
     if sample:
         out += ["", f"### Missions sampled from your fields ({len(sample)} of "

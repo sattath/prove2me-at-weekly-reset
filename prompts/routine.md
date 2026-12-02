@@ -80,7 +80,7 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
      "Lean/Mathlib setup failed: <last log line>", steps 4 and 5, stop.
 3. `p2m status`. Note `dry_run`, `claim_limit` (1 in a test run, otherwise none), the caps,
    `min_minutes_before_giving_up` and `run_id`. Read `autoprover.config.json` for
-   `max_skips_per_run`, `minutes_per_claim`, `allow_disproofs`, `allow_sketches` (env
+   `max_consecutive_skips`, `minutes_per_claim`, `allow_disproofs`, `allow_sketches` (env
    overrides shown by `status` win).
 4. Earlier runs' logs are already in `logs/` (this repo); `candidates` skips the claims they
    attempted.
@@ -99,9 +99,13 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
    `platform_imports`, and statements you can see a route to. Work through it one claim at a
    time. There is no cap on the number of claims: the run's job is to use the time and allowance
    left before the weekly reset. Keep starting claims until the usage check before a claim says
-   no-go (it also ends the run shortly before the reset), `max_skips_per_run` claims have been
-   skipped, the failed-submission cap (`max_failed_submissions_per_run`) is reached, `claim_limit` claims have been attempted (test run),
-   or the shortlist runs out.
+   no-go (it also ends the run shortly before the reset), `max_consecutive_skips` claims in a
+   row have been skipped, the failed-submission cap (`max_failed_submissions_per_run`) is
+   reached, or `claim_limit` claims have been attempted (test run).
+   When every claim on the shortlist has a `submit` result or a `record`, get a fresh shortlist:
+   `p2m candidates > .autoprover/candidates.json` again (each call leaves out every claim already
+   offered in this run and looks at more missions). Running out of a shortlist is never a reason
+   to stop; only a refill that comes back empty is ("candidates exhausted").
 3. Test run (`test_run` is true in the config): the run exists to show that every stage works,
    Lean included. It attempts at most one claim (`claim_limit` 1). Pick the candidate you judge easiest. Even if you then judge it infeasible,
    compile at least one Lean file before recording it (its fetched statement, or a scratch file
@@ -239,13 +243,13 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
    line starting with the skip-rule letter, e.g. `(c) needs ...`. Every claim you started must end with a `submit` result or a `record`.
 
 Then move to the next claim. Stop when the usage check before a claim says no-go, after
-`max_skips_per_run` SKIPPED claims, when the failed-submission cap is reached, after `claim_limit`
-attempted claims (test run), or when the shortlist runs out. There is no other cap on the
-number of claims.
+`max_consecutive_skips` SKIPPED claims in a row, when the failed-submission cap is reached, after
+`claim_limit` attempted claims (test run), or when a refilled shortlist comes back empty (step
+1.2). There is no other cap on the number of claims.
 
 ## Step 3: summary
 
-`p2m summary --stop-reason "<why the run ended: e.g. shortlist exhausted / no candidates /
+`p2m summary --stop-reason "<why the run ended: e.g. candidates exhausted / no candidates /
 usage limit / failed-submission cap / error X>"`. This writes `logs/<run_id>.md`, `logs/<run_id>.jsonl`
 and, in dry run, `logs/<run_id>/` (the would-be submissions), and prints the markdown followed
 by one line `NOTIFY: <message or NONE>`. Every `p2m summary` call is followed by steps 4 and 5.

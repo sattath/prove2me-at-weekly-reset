@@ -145,6 +145,99 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("0 not reached", self.m.shortlist_lines(tried)[1])
 
 
+class RefillTests(unittest.TestCase):
+    """A run asks for a fresh shortlist when it has worked through one."""
+
+    def setUp(self):
+        self.m = load_p2m()
+
+    def run_candidates(self, api, cfg):
+        import contextlib
+        import io
+        import json
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            self.m.cmd_candidates(api, cfg, None)
+        return [c["theorem_id"] for c in json.loads(buf.getvalue())]
+
+    def test_refill_widens_the_sample_skips_offered_claims_and_caches_missions(self):
+        class CandApi(FakeApi):
+            def get(self, path, **params):
+                if path == "/environments":
+                    return {"environments": [{"is_default": True, "mathlib_rev": "rev"}]}
+                if path.startswith("/theorems/") and not path.endswith("/open-leaves"):
+                    tid = path.split("/")[2]
+                    return {"theorem_id": tid, "theorem_name": tid, "status": "Open", "mathlib_rev": "rev",
+                            "formal_statement": "x", "audits": []}
+                return super().get(path, **params)
+
+        missions = [mission(i, "tcs") for i in range(6)]
+        leaves = {f"root{i}": [leaf(f"t{i}a", 1), leaf(f"t{i}b", 1)] for i in range(6)}
+        api = CandApi(missions, leaves)
+        sel = {**self.m.DEFAULT_CONFIG["selection"], "fields": ["tcs"], "missions_per_run": 2, "pool_size": 3}
+        cfg = {**self.m.DEFAULT_CONFIG, "selection": sel}
+        first = self.run_candidates(api, cfg)
+        self.assertEqual(len(first), 3)
+        # Nothing recorded for the 4th leaf of the first two missions; the refill still must not repeat
+        # the 3 already offered, and looks at 4 missions now.
+        second = self.run_candidates(api, cfg)
+        self.assertFalse(set(first) & set(second))
+        self.assertEqual(len(second), 3)
+        third = self.run_candidates(api, cfg)
+        self.assertFalse((set(first) | set(second)) & set(third))
+        logged = [e for e in self.m.ledger() if e.get("event") == "candidates"]
+        self.assertEqual([e["batch"] for e in logged], [1, 2, 3])
+        self.assertEqual(len(logged[-1]["missions_sampled"]), 6)
+        self.assertEqual(sum(1 for p, _ in api.calls if p == "/missions"), 1)  # listed once, then cached
+        lines = self.m.shortlist_lines(self.m.ledger())
+        self.assertIn("in 3 shortlists", lines[1])
+        # All 12 leaves offered: a further refill is empty, which ends the run.
+        self.run_candidates(api, cfg)
+        self.assertEqual(self.run_candidates(api, cfg), [])
+
+
+class MetaprogrammingTests(unittest.TestCase):
+    def setUp(self):
+        self.m = load_p2m()
+
+    def test_rejected_commands_found_and_notation_allowed(self):
+        bad = ("syntax \"t\" : tactic\nmacro_rules | `(tactic| t) => `(tactic| rfl)\n"
+               "  local macro \"m\" : tactic => `(tactic| rfl)\nelab \"e\" : tactic => pure ()\n"
+               "@[inherit_doc] scoped syntax \"s\" : term\nelab_rules : tactic | _ => pure ()\n"
+               "declare_syntax_cat foo\n")
+        msg = self.m.metaprogramming_problems(bad)
+        self.assertEqual(len(msg), 1)
+        for k in ("`syntax`", "`macro_rules`", "`macro`", "`elab`", "`elab_rules`", "`declare_syntax_cat`"):
+            self.assertIn(k, msg[0])
+        ok = ("local notation \"one\" => (1 : Nat)\nnotation \"two\" => (2 : Nat)\n"
+              "infixl:65 \" +p \" => Nat.add\nnotation3 \"x\" => (1 : Nat)\n"
+              "theorem solution : True := by\n  have macro_ok := trivial\n  exact trivial\n")
+        self.assertEqual(self.m.metaprogramming_problems(ok), [])
+
+
+class TestResetTests(unittest.TestCase):
+    def test_pretend_reset_drives_the_window_rule(self):
+        import time
+        m = load_p2m()
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+        u = {"five_hour": {"utilization": 0.1}, "seven_day": {"utilization": 0.1, "resets_at": iso(time.time() + 5 * 86400)}}
+        cfg = dict(m.DEFAULT_CONFIG)
+        self.assertEqual(m.usage_decision(u, cfg)["kind"], "window")  # real reset days away
+        old = os.environ.get("AUTOPROVER_TEST_RESET_AT")
+        try:
+            os.environ["AUTOPROVER_TEST_RESET_AT"] = iso(time.time() + 2 * 3600)
+            d = m.usage_decision(u, cfg, mode="start-claim")
+            self.assertTrue(d["go"], d)
+            self.assertEqual(d["claim_budget_minutes"], cfg["minutes_per_claim"])
+            os.environ["AUTOPROVER_TEST_RESET_AT"] = iso(time.time() + 3 * 60)
+            self.assertEqual(m.usage_decision(u, cfg)["kind"], "window")  # inside the reset buffer
+            os.environ["AUTOPROVER_TEST_RESET_AT"] = iso(time.time() + 2 * 3600)
+            u["five_hour"]["utilization"] = 0.5
+            self.assertEqual(m.usage_decision(u, cfg)["kind"], "limit")  # caps still apply
+        finally:
+            os.environ.pop("AUTOPROVER_TEST_RESET_AT", None) if old is None else os.environ.__setitem__("AUTOPROVER_TEST_RESET_AT", old)
+
+
 class GoalsTests(unittest.TestCase):
     def setUp(self):
         self.m = load_p2m()
