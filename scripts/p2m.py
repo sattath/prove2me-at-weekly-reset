@@ -15,7 +15,9 @@ Standard library only. Run `python3 scripts/p2m.py -h` for the commands.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import http.client
 import json
@@ -85,6 +87,11 @@ DEFAULT_CONFIG = {
     # Claims judged out of reach before any real work (SKIPPED): the run stops after this many
     # in a row (a claim that got a real attempt resets the count).
     "max_consecutive_skips": 100,
+    # Parallel work: provers working on claims at the same time (1 = one claim at a time),
+    # and scouts triaging the shortlist for them. The usage caps are the same either way;
+    # parallel claims only spend the allowance faster inside the same window.
+    "max_parallel_claims": 3,
+    "max_scouts": 2,
     # Minimum effort before GAVE_UP / OUT_OF_TIME: `p2m record` refuses them (exit 11) until
     # this many minutes (or half the claim's time budget, if smaller) have passed since the
     # claim's `fetch`, and at least one `p2m check` has built an attempt.
@@ -125,6 +132,11 @@ DEFAULT_CONFIG = {
         "exclude_name_prefixes": ["OpenProblems."],
         "skip_flagged": True,
         "skip_attempted_by_me": True,
+        # Learn from earlier runs: retry once a claim whose GAVE_UP note left a hand-off
+        # (`Remaining: ...`), and move theorems from families skipped as (c) at least this
+        # many times to the back of the shortlist (0: never).
+        "skip_memory": True,
+        "demote_family_after_skips": 2,
         "pool_size": 15,
     },
 }
@@ -172,6 +184,10 @@ def load_config() -> dict:
     v = cfg.get("registry_mission_id")
     if not isinstance(v, str) or (v.strip() and not re.fullmatch(r"[0-9a-fA-F-]{36}", v.strip())):
         die(f"autoprover.config.json: registry_mission_id must be \"\" (off) or a mission id, got {v!r}")
+    for k, hi in (("max_parallel_claims", 8), ("max_scouts", 4)):
+        v = cfg.get(k)
+        if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= hi:
+            die(f"autoprover.config.json: {k} must be a whole number from 1 to {hi}, got {v!r}")
     v = cfg.get("max_consecutive_skips")
     if isinstance(v, bool) or not isinstance(v, int) or v < 0:
         die(f"autoprover.config.json: max_consecutive_skips must be a non-negative whole number, got {v!r}")
@@ -228,10 +244,24 @@ def run_id() -> str:
     return f.read_text().strip()
 
 
-def ledger_append(event: dict) -> None:
+@contextlib.contextmanager
+def state_lock(name: str):
+    """Exclusive lock shared by every `p2m` process of this run (parallel provers):
+    `ledger` for appends, `mirror` for mirrored_modules.json, `build` for the local gates
+    (they share AutoproverCheck/ and one lake build at a time), `submit` for the cap
+    recount and upload start, `queue` for the claim queue."""
     STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / f"{name}.lock", "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def ledger_append(event: dict) -> None:
     event = {"time": now(), **event}
-    with open(STATE / "ledger.jsonl", "a") as fh:
+    with state_lock("ledger"), open(STATE / "ledger.jsonl", "a") as fh:
         fh.write(json.dumps(event) + "\n")
 
 
@@ -275,6 +305,32 @@ def previously_attempted() -> set[str]:
         if e.get("status") or key not in latest:
             latest[key] = (tid, e.get("status"))
     return {tid for tid, status in latest.values() if status not in RETRYABLE_STATUSES}
+
+
+def family(name: str) -> str:
+    """A theorem's family: its name without the last component (e.g. `HILL.PRG`)."""
+    return name.rsplit(".", 1)[0] if "." in name else name
+
+
+def skip_memory(events: list[dict]) -> tuple[dict[str, int], dict[str, dict]]:
+    """From earlier runs' logs: (c)-skips per family, and claims worth one more try: a single
+    GAVE_UP / OUT_OF_TIME whose note is a hand-off (`Remaining: ...`), never retried since."""
+    c_skips: dict[str, int] = {}
+    tries: dict[str, list[dict]] = {}
+    for e in events:
+        if e.get("event") != "result" or not e.get("theorem_id"):
+            continue
+        tries.setdefault(e["theorem_id"], []).append(e)
+        if e.get("status") == "SKIPPED" and (e.get("note") or "").startswith("(c)") and e.get("theorem_name"):
+            f = family(e["theorem_name"])
+            c_skips[f] = c_skips.get(f, 0) + 1
+    resume = {}
+    for tid, es in tries.items():
+        last = es[-1]
+        if (len(es) == 1 and last.get("status") in ("GAVE_UP", "OUT_OF_TIME")
+                and (last.get("note") or "").lstrip().startswith("Remaining:")):
+            resume[tid] = last
+    return c_skips, resume
 
 
 # ---------------------------------------------------------------- API client
@@ -698,6 +754,8 @@ def cmd_status(api: Api, cfg: dict, args) -> None:
         "allow_web": cfg.get("allow_web") is True,
         "claim_limit": cfg["claim_limit"],
         "max_consecutive_skips": cfg["max_consecutive_skips"],
+        "max_parallel_claims": cfg["max_parallel_claims"],
+        "max_scouts": cfg["max_scouts"],
         "test_reset_at": os.environ.get("AUTOPROVER_TEST_RESET_AT") or None,
         "min_minutes_before_giving_up": cfg["min_minutes_before_giving_up"],
         "max_failed_submissions_per_run": cfg["max_failed_submissions_per_run"],
@@ -897,9 +955,16 @@ def cmd_fields(api: Api, cfg: dict, args) -> None:
 
 def cmd_candidates(api: Api, cfg: dict, args) -> None:
     """Print a ranked shortlist of claims to attempt, as JSON."""
+    print(json.dumps(shortlist(api, cfg), indent=2, ensure_ascii=False))
+
+
+def shortlist(api: Api, cfg: dict) -> list[dict]:
+    """A ranked shortlist of claims (logged as a `candidates` event)."""
     sel = cfg["selection"]
     env_rev = next(e for e in api.get("/environments")["environments"] if e["is_default"])["mathlib_rev"]
     skip = previously_attempted() if sel["skip_attempted_by_me"] else set()
+    c_skips, resume = skip_memory(log_events()) if sel["skip_memory"] else ({}, {})
+    skip -= set(resume)  # one more try for a hand-off from an earlier run
     events = ledger()
     skip |= {e["theorem_id"] for e in events if e.get("event") == "result"}
     # A refill (a later call in the same run) leaves out every claim already offered in this
@@ -912,7 +977,7 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
     out = []
     # Why rows were passed over, logged with the shortlist so an empty or short one can be explained.
     dropped = {"offered_earlier_this_run": 0, "attempted_before": 0, "excluded_prefix": 0, "not_open": 0, "other_environment": 0,
-               "statement_too_long": 0, "flagged": 0}
+               "statement_too_long": 0, "flagged": 0, "family_often_skipped": 0}
     examined = 0
     passed_over: list[dict] = []
 
@@ -920,11 +985,23 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
         dropped[why] += 1
         if len(passed_over) < 300:
             passed_over.append({"theorem_id": r["theorem_id"], "theorem_name": r.get("theorem_name"),
-                                "source": r.get("_source"), "reason": why})
+                                "source": r.get("_source") or r.get("source"), "reason": why})
 
-    for r in _theorem_rows(api, cfg, env_rev, batches):
+    # Hand-offs first (at most 3 per shortlist), then the selection's sources. Theorems from
+    # families earlier runs skipped as (c) at least `demote_family_after_skips` times go to the
+    # back: they fill the shortlist only if nothing else does.
+    resume_rows = []
+    for tid in [t for t in resume if t not in offered][:3]:
+        try:
+            resume_rows.append({**api.get(f"/theorems/{tid}"), "_source": "resume"})
+        except RuntimeError:
+            continue
+    demoted: list[dict] = []
+    for r in [*resume_rows, *_theorem_rows(api, cfg, env_rev, batches)]:
         if len(out) >= sel["pool_size"]:
             break
+        if r["theorem_id"] in {c["theorem_id"] for c in out}:
+            continue
         examined += 1
         if r["theorem_id"] in offered:
             drop(r, "offered_earlier_this_run")
@@ -953,7 +1030,8 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
             if any(a.get("decision") == "flag" for a in audits):
                 drop(r, "flagged")
                 continue
-        out.append({
+        fam_skips = c_skips.get(family(r.get("theorem_name") or ""), 0)
+        row = {
             "theorem_id": r["theorem_id"],
             "theorem_name": r["theorem_name"],
             "title": r.get("theorem_title"),
@@ -963,15 +1041,27 @@ def cmd_candidates(api: Api, cfg: dict, args) -> None:
             "statement_chars": len(r.get("formal_statement", "")),
             "platform_imports": len(platform_imports((r.get("preamble") or "") + r.get("formal_statement", ""))),
             "tags": r.get("tags", []),
-        })
+        }
+        if r["theorem_id"] in resume:
+            row["handoff"] = (resume[r["theorem_id"]].get("note") or "")[:600]
+        if sel["demote_family_after_skips"] and fam_skips >= sel["demote_family_after_skips"]:
+            row["family_c_skips"] = fam_skips
+            demoted.append(row)
+            continue
+        out.append(row)
+    room = max(0, sel["pool_size"] - len(out))
+    out += demoted[:room]
+    for r in demoted[room:]:
+        drop(r, "family_often_skipped")
     # Kept in the run log, so a later look can see which claims the run passed over.
     ledger_append({"event": "candidates", "batch": batches, "examined": examined, "dropped": dropped,
                    "missions_sampled": list(FIELD_SAMPLE), "passed_over": passed_over, "candidates": [
-        {k: c[k] for k in ("theorem_id", "theorem_name", "source", "closability", "statement_chars")}
+        {k: c[k] for k in ("theorem_id", "theorem_name", "source", "closability", "statement_chars",
+                           "platform_imports", "handoff", "family_c_skips") if k in c}
         for c in out]})
     print(f"candidates (shortlist {batches} of this run): {len(out)} shortlisted of {examined} examined; passed over: "
           + (", ".join(f"{k} {v}" for k, v in dropped.items() if v) or "none"), file=sys.stderr)
-    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return out
 
 
 def _definition_row(r: dict) -> dict:
@@ -1054,10 +1144,12 @@ def _mirror(api: Api, modules: list[str], env_rev: str) -> dict[str, dict]:
         path.write_text(src)
         done[mod] = {"id": row["theorem_id"], "name": row["theorem_name"], "status": row["status"]}
         todo.extend(platform_imports(src))
-    MIRRORS.parent.mkdir(parents=True, exist_ok=True)
-    known = json.loads(MIRRORS.read_text()) if MIRRORS.exists() else {}
-    known.update(done)
-    MIRRORS.write_text(json.dumps(known, indent=1))
+    with state_lock("mirror"):
+        known = json.loads(MIRRORS.read_text()) if MIRRORS.exists() else {}
+        known.update(done)
+        tmp = MIRRORS.with_suffix(".tmp")
+        tmp.write_text(json.dumps(known, indent=1))
+        tmp.replace(MIRRORS)
     return done
 
 
@@ -1082,7 +1174,7 @@ def cmd_fetch(api: Api, cfg: dict, args) -> None:
     except RuntimeError as e:
         missions_error = f"missions lookup failed: {e}"[:300]
     discussion = discussion_context(api, t["theorem_id"], missions, missions_error)
-    print(json.dumps({
+    out = {
         "theorem_id": t["theorem_id"],
         "theorem_name": t["theorem_name"],
         "title": t.get("theorem_title"),
@@ -1101,7 +1193,15 @@ def cmd_fetch(api: Api, cfg: dict, args) -> None:
         "decompositions": decomps,
         "missions": missions,
         "discussion": discussion,
-    }, indent=2, ensure_ascii=False))
+    }
+    text = json.dumps(out, indent=2, ensure_ascii=False)
+    fetch_file(t["theorem_id"]).parent.mkdir(parents=True, exist_ok=True)
+    fetch_file(t["theorem_id"]).write_text(text)  # `take` hands this to the prover
+    print(text)
+
+
+def fetch_file(theorem_id: str) -> Path:
+    return STATE / "fetched" / f"{theorem_id}.json"
 
 
 # ---------------------------------------------------------------- mission discussions
@@ -1476,7 +1576,13 @@ def metaprogramming_problems(code: str) -> list[str]:
 
 
 def gate(api: Api | None, cfg: dict, theorem_id: str, sol: Path, proof_type: str) -> dict:
-    """All local checks a solution must pass before it may be submitted."""
+    """All local checks a solution must pass before it may be submitted. One gate at a time
+    per run: parallel provers share the Lean workspace and AutoproverCheck/."""
+    with state_lock("build"):
+        return _gate(api, cfg, theorem_id, sol, proof_type)
+
+
+def _gate(api: Api | None, cfg: dict, theorem_id: str, sol: Path, proof_type: str) -> dict:
     t = api.get(f"/theorems/{theorem_id}")
     name = t["theorem_name"]
     stale = target_changes(t, theorem_id, ledger())
@@ -1760,20 +1866,22 @@ def cmd_submit(api: Api, cfg: dict, args) -> None:
     data = sol.read_bytes()
     if hashlib.sha256(data).hexdigest() != res["sha256"]:
         die("solution file changed after the gates ran; not submitting", 2)
-    events = ledger()  # re-read: the gates took a while
-    if failed_submissions(events) >= cfg["max_failed_submissions_per_run"]:
-        die(f"max_failed_submissions_per_run ({cfg['max_failed_submissions_per_run']}) reached", 5)
-    why = resubmit_refusal(events, args.theorem_id, res["sha256"])
-    if why:
-        die(why, 10)
     form = {"theorem_id": args.theorem_id, "proof_type": args.proof_type, "file": ("solution.lean", data)}
     if explanation.strip():
         form["explanation"] = explanation
-    started = time.time()
-    base = {**base, "attempt_id": uuid.uuid4().hex[:16], "started_at": now()}
-    # Logged before the upload, so a crash mid-upload still counts as failed and
-    # blocks a second upload of this theorem in this run.
-    ledger_append({"event": "submit_started", **base})
+    # Locked so parallel provers cannot both pass the cap with the last free slot.
+    with state_lock("submit"):
+        events = ledger()  # re-read: the gates took a while
+        if failed_submissions(events) >= cfg["max_failed_submissions_per_run"]:
+            die(f"max_failed_submissions_per_run ({cfg['max_failed_submissions_per_run']}) reached", 5)
+        why = resubmit_refusal(events, args.theorem_id, res["sha256"])
+        if why:
+            die(why, 10)
+        started = time.time()
+        base = {**base, "attempt_id": uuid.uuid4().hex[:16], "started_at": now()}
+        # Logged before the upload, so a crash mid-upload still counts as failed and
+        # blocks a second upload of this theorem in this run.
+        ledger_append({"event": "submit_started", **base})
     # The upload is sent exactly once: never retried, and recovery below only reads.
     status, err, recovered = "PENDING", "", False
     try:
@@ -1890,8 +1998,9 @@ def give_up_effort(cfg: dict, theorem_id: str, events: list[dict], now_s: float)
     """Effort spent on this claim so far, and whether it is enough to record GAVE_UP or
     OUT_OF_TIME: minutes since its latest `fetch` (the claim's start) at least
     min(min_minutes_before_giving_up, half the claim's budget), and at least one `check`."""
+    # A queued claim starts when a prover `take`s it, not when the scout fetched it.
     start_i = max((i for i, e in enumerate(events)
-                   if e.get("event") == "fetched" and e.get("theorem_id") == theorem_id), default=None)
+                   if e.get("event") in ("fetched", "taken") and e.get("theorem_id") == theorem_id), default=None)
     budget = float(cfg["minutes_per_claim"])
     for e in events[:start_i] if start_i is not None else events:
         d = e.get("decision") or {}
@@ -1970,6 +2079,187 @@ def cmd_register(api: Api, cfg: dict, args) -> None:
     print(json.dumps({"status": "ok", "posted": posted, "failed": failed,
                       "already_listed": len(accepted) - len(todo),
                       "left_for_next_run": max(0, len(todo) - MAX_REGISTRY_POSTS_PER_RUN)}, indent=2))
+
+
+# ---------------------------------------------------------------- claim queue
+# Scouts triage the shortlist (`next-candidate`, `fetch`, then `queue-add` or `record
+# SKIPPED`); provers `take` queued claims and work on them in parallel. All state is in this
+# run's ledger, changed under the `queue` lock, so any number of `p2m` processes agree.
+
+SCOUT_ACTIVE_S = 20 * 60  # a scout counts as active this long after its latest `next-candidate`
+QUEUE_WAIT_S = 60
+TRIAGE_STALE_S = 30 * 60
+
+
+def _ended(events: list[dict]) -> set[str]:
+    """Theorems finished in this run: a result (submit verdict or record) or a dropped claim."""
+    return {e["theorem_id"] for e in events if e.get("theorem_id")
+            and (e.get("event") in ("result", "queue_dropped") or (e.get("event") == "check" and e.get("stale")))}
+
+
+def queue_state(cfg: dict, events: list[dict], now_s: float | None = None) -> dict:
+    now_s = time.time() if now_s is None else now_s
+    ended = _ended(events)
+    queued = [e for e in events if e.get("event") == "queued"]
+    taken = {e["theorem_id"] for e in events if e.get("event") == "taken"}
+    ready = [e for e in queued if e["theorem_id"] not in taken and e["theorem_id"] not in ended]
+    in_queue = {e["theorem_id"] for e in queued}
+    triaging = {}
+    for e in events:
+        if e.get("event") == "triage":
+            triaging[e["theorem_id"]] = e
+    # A triage with no outcome after TRIAGE_STALE_S was abandoned (e.g. a scout that crashed).
+    triaging = {t: e for t, e in triaging.items() if t not in ended and t not in in_queue
+                and now_s - (_epoch(e.get("time")) or 0) < TRIAGE_STALE_S}
+    last_scout: dict[str, float] = {}
+    for e in events:
+        if e.get("event") in ("triage", "scout_wait") and e.get("worker"):
+            last_scout[e["worker"]] = _epoch(e.get("time")) or 0
+        if e.get("event") == "scout_end" and e.get("worker"):
+            last_scout.pop(e["worker"], None)
+    active = sorted(w for w, t in last_scout.items() if now_s - t < SCOUT_ACTIVE_S)
+    # SKIPPED claims since the latest claim that went to a prover (or since the start).
+    skips = 0
+    for e in reversed(events):
+        if e.get("event") == "queued":
+            break
+        if e.get("event") == "result" and e.get("status") == "SKIPPED":
+            skips += 1
+    done = next((e.get("reason") for e in events if e.get("event") == "scouting_done"), None)
+    stop = next((e.get("reason") for e in events if e.get("event") == "run_stop"), None)
+    return {"ready": ready, "taken": sorted(taken), "triaging": triaging, "active_scouts": active,
+            "consecutive_skips": skips, "scouting_done": done, "stop": stop}
+
+
+def _stop_reason(cfg: dict, events: list[dict], st: dict) -> str | None:
+    if st["stop"]:
+        return st["stop"]
+    if not cfg["dry_run"] and failed_submissions(events) >= cfg["max_failed_submissions_per_run"]:
+        return f"failed-submission cap reached (max_failed_submissions_per_run {cfg['max_failed_submissions_per_run']})"
+    if cfg["claim_limit"] is not None and len(st["taken"]) >= cfg["claim_limit"]:
+        return f"claim_limit {cfg['claim_limit']} reached (test run)"
+    return None
+
+
+def _emit(obj: dict) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+def cmd_next_candidate(api: Api, cfg: dict, args) -> None:
+    """Scout: the next shortlisted theorem to triage, refilling the shortlist when it runs out.
+    Prints {"status": "candidate"|"wait"|"done"|"stop", ...}."""
+    with state_lock("queue"):
+        events = ledger()
+        st = queue_state(cfg, events)
+        stop = _stop_reason(cfg, events, st)
+        if stop:
+            return _emit({"status": "stop", "reason": stop})
+        if st["scouting_done"]:
+            return _emit({"status": "done", "reason": st["scouting_done"]})
+        if st["consecutive_skips"] >= cfg["max_consecutive_skips"]:
+            reason = f"{st['consecutive_skips']} SKIPPED claims in a row (max_consecutive_skips)"
+            ledger_append({"event": "scouting_done", "worker": args.worker, "reason": reason})
+            return _emit({"status": "done", "reason": reason})
+        if len(st["ready"]) >= cfg["max_parallel_claims"]:
+            ledger_append({"event": "scout_wait", "worker": args.worker})
+            return _emit({"status": "wait", "seconds": QUEUE_WAIT_S,
+                          "reason": f"{len(st['ready'])} claims already wait for a prover"})
+        seen = _ended(events) | set(st["triaging"]) | {e["theorem_id"] for e in events if e.get("event") == "queued"}
+        for refill in (False, True):
+            if refill:
+                if not shortlist(api, cfg):
+                    reason = "candidates exhausted (a refilled shortlist came back empty)"
+                    ledger_append({"event": "scouting_done", "worker": args.worker, "reason": reason})
+                    return _emit({"status": "done", "reason": reason})
+                events = ledger()
+            left = [c for e in events if e.get("event") == "candidates" for c in e.get("candidates") or []
+                    if c.get("theorem_id") and c["theorem_id"] not in seen]
+            if left:
+                # Hand-offs first, often-skipped families last; then likely-closable, short statements.
+                c = min(left, key=lambda c: (c.get("source") != "resume", "family_c_skips" in c,
+                                             -(c.get("closability") or 0), c.get("statement_chars") or 0,
+                                             c.get("platform_imports") or 0))
+                ledger_append({"event": "triage", "worker": args.worker, "theorem_id": c["theorem_id"],
+                               "theorem_name": c.get("theorem_name")})
+                return _emit({"status": "candidate", **c})
+        reason = "candidates exhausted"
+        ledger_append({"event": "scouting_done", "worker": args.worker, "reason": reason})
+        _emit({"status": "done", "reason": reason})
+
+
+def cmd_queue_add(api: Api, cfg: dict, args) -> None:
+    """Scout: hand a fetched, triaged claim to the provers, with a short note on the route."""
+    with state_lock("queue"):
+        events = ledger()
+        if not any(e.get("event") == "fetched" and e.get("theorem_id") == args.theorem_id for e in events):
+            die("`p2m fetch` this theorem first (the prover reads the fetch output)", 2)
+        if args.theorem_id in _ended(events) or any(
+                e.get("event") == "queued" and e.get("theorem_id") == args.theorem_id for e in events):
+            die("this theorem is already queued or finished in this run", 2)
+        name = next(e.get("theorem_name") for e in reversed(events)
+                    if e.get("event") == "fetched" and e.get("theorem_id") == args.theorem_id)
+        ledger_append({"event": "queued", "worker": args.worker, "theorem_id": args.theorem_id,
+                       "theorem_name": name, "note": (args.note or "")[:1000]})
+        _emit({"status": "queued", "theorem_id": args.theorem_id, "theorem_name": name,
+               "waiting": len(queue_state(cfg, ledger())["ready"])})
+
+
+def cmd_take(api: Api, cfg: dict, args) -> None:
+    """Prover: the next queued claim, after the start-claim usage gate. Prints {"status":
+    "claim" (with claim_budget_minutes and the fetch output's file), "scout" (queue empty:
+    triage one candidate yourself), "wait", "done" or "stop"}. Exit 0 in every case."""
+    with state_lock("queue"):
+        events = ledger()
+        st = queue_state(cfg, events)
+        stop = _stop_reason(cfg, events, st)
+        if stop:
+            return _emit({"status": "stop", "reason": stop})
+        if not st["ready"]:
+            if st["scouting_done"] and not st["triaging"]:
+                return _emit({"status": "done", "reason": st["scouting_done"]})
+            if not st["scouting_done"] and len(st["active_scouts"]) < cfg["max_scouts"]:
+                return _emit({"status": "scout", "reason": "no claim is ready and fewer than max_scouts "
+                              "scouts are active: triage candidates (`next-candidate`) until you queue one"})
+            return _emit({"status": "wait", "seconds": QUEUE_WAIT_S, "reason": "no claim ready yet"})
+        out, decision = evaluate_usage(cfg, "start-claim")
+        ledger_append({"event": "usage", "via": "take", **out, "decision": decision})
+        if not decision["go"]:
+            ledger_append({"event": "run_stop", "worker": args.worker, "reason": decision["reason"]})
+            return _emit({"status": "stop", "reason": decision["reason"], "usage_kind": decision["kind"]})
+        c = st["ready"][0]
+        budget = decision.get("claim_budget_minutes") or cfg["minutes_per_claim"]
+        ledger_append({"event": "taken", "worker": args.worker, "theorem_id": c["theorem_id"],
+                       "theorem_name": c.get("theorem_name"), "claim_budget_minutes": budget})
+        _emit({"status": "claim", "theorem_id": c["theorem_id"], "theorem_name": c.get("theorem_name"),
+               "scout_note": c.get("note"), "claim_budget_minutes": budget,
+               "fetch_file": str(fetch_file(c["theorem_id"])),
+               "solution_file": str(WS / "Solutions" / f"Sol_{slug(c.get('theorem_name') or '')}.lean"),
+               "scratch_file": str(WS / "AutoproverCheck" / f"Scratch_{slug(c.get('theorem_name') or '')}.lean")})
+
+
+def cmd_queue_status(api: Api, cfg: dict, args) -> None:
+    """Main agent: the queue at a glance, and claims taken but never finished (no result)."""
+    events = ledger()
+    st = queue_state(cfg, events)
+    ended = _ended(events)
+    unfinished = [{"theorem_id": e["theorem_id"], "theorem_name": e.get("theorem_name"), "worker": e.get("worker")}
+                  for e in events if e.get("event") == "taken" and e["theorem_id"] not in ended]
+    _emit({"ready": [e["theorem_id"] for e in st["ready"]], "triaging": sorted(st["triaging"]),
+           "taken": len(st["taken"]), "unfinished": unfinished, "active_scouts": st["active_scouts"],
+           "scouting_done": st["scouting_done"], "stop": _stop_reason(cfg, events, st)})
+
+
+def cmd_scout_end(api: Api, cfg: dict, args) -> None:
+    """Scout: stop counting this worker as an active scout (it went back to proving or ended)."""
+    ledger_append({"event": "scout_end", "worker": args.worker})
+    print("ok")
+
+
+def cmd_stop(api: Api, cfg: dict, args) -> None:
+    """Any worker: end the run for everyone (e.g. a usage no-go from check/submit). `take` and
+    `next-candidate` then answer "stop"; claims in progress are finished and recorded."""
+    ledger_append({"event": "run_stop", "worker": args.worker, "reason": args.reason[:500]})
+    print("ok")
 
 
 def cmd_record(api: Api, cfg: dict, args) -> None:
@@ -2573,6 +2863,20 @@ def main() -> None:
     sub.add_parser("followup", help="look up final verdicts of earlier runs' pending submissions (read-only)")
     sub.add_parser("register", help="link accepted proofs in the registry mission's discussion "
                    "(registry_mission_id; live runs only, skips ones already linked)")
+    s = sub.add_parser("next-candidate", help="scout: next shortlisted theorem to triage (refills the shortlist)")
+    s.add_argument("--worker", required=True)
+    s = sub.add_parser("queue-add", help="scout: hand a fetched claim to the provers")
+    s.add_argument("theorem_id")
+    s.add_argument("--worker", required=True)
+    s.add_argument("--note", default="", help="the route you see, sources, pitfalls (<= 1000 chars)")
+    s = sub.add_parser("take", help="prover: next queued claim, after the start-claim usage gate")
+    s.add_argument("--worker", required=True)
+    sub.add_parser("queue-status", help="the claim queue, and claims taken but never finished")
+    s = sub.add_parser("scout-end", help="scout: no longer an active scout")
+    s.add_argument("--worker", required=True)
+    s = sub.add_parser("stop", help="end the run for every worker")
+    s.add_argument("--worker", required=True)
+    s.add_argument("--reason", required=True)
     s = sub.add_parser("record", help="record a claim abandoned without submitting")
     s.add_argument("theorem_id")
     s.add_argument("theorem_name")

@@ -177,7 +177,7 @@ Settings:
   | A full model ID, e.g. `claude-opus-5-5` | Pinned to that exact version; it never changes until you edit the routine. |
 
   In the routine dialog, pick the model by name, e.g. **Opus**. Claude, through the routine API: set the model to the alias `opus`, not a full ID, unless the user asks to pin one.
-- **Tools:** Bash, Read, Write, Edit, Glob, Grep, PushNotification. **No WebSearch or WebFetch by default**: Lean and the whole of Mathlib are on the machine, and the best runs so far used no web. Web tools would add a way to send data out that bypasses the environment's network allowlist (WebFetch can request any address), and more untrusted text. Claude, through the routine API: also set `disallowed_tools` to `["WebSearch", "WebFetch", "mcp__github"]` (the last is a GitHub tool set built into every cloud session; runs use plain `git` instead).
+- **Tools:** Bash, Read, Write, Edit, Glob, Grep, PushNotification, and Agent (the run starts its scout and provers as subagents, `max_parallel_claims`). **No WebSearch or WebFetch by default**: Lean and the whole of Mathlib are on the machine, and the best runs so far used no web. Web tools would add a way to send data out that bypasses the environment's network allowlist (WebFetch can request any address), and more untrusted text. Claude, through the routine API: also set `disallowed_tools` to `["WebSearch", "WebFetch", "mcp__github"]` (the last is a GitHub tool set built into every cloud session; runs use plain `git` instead).
   - **Why `disallowed_tools` is needed:** WebSearch and WebFetch are available in every cloud session unless the routine's `disallowed_tools` names them. Leaving them out of `allowed_tools` is not enough. Without `disallowed_tools`, the run's self-check finds them and stops before doing any work (`unsafe routine setup: WebSearch, WebFetch available but not allowed`).
   - **This applies to every routine that runs this tool,** including one-off test routines created to try a release: copy `allowed_tools` and `disallowed_tools` from the create request below.
   - **Optional: full web access**, e.g. so the prover can read papers on arXiv. It takes two switches, on purpose: add WebSearch and WebFetch to the routine's tools (and remove them from `disallowed_tools`), **and** set `"allow_web": true` in `autoprover.config.json`. With only one of the two, the run's self-check stops the run. The cost: a run misled by hostile text could leak what its shell can read, i.e. your Prove2me key, the encryption secret and the data repo's contents (not your GitHub or Claude logins, which never enter the machine). To undo, reverse both switches.
@@ -208,7 +208,7 @@ Claude, the create request (fill in the `<...>` parts; generate a fresh lowercas
         {"git_repository": {"url": "https://github.com/<owner>/<data repo>"}},
         {"git_repository": {"url": "https://github.com/sattath/prove2me-at-weekly-reset"}}
       ],
-      "allowed_tools": ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "PushNotification"],
+      "allowed_tools": ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "PushNotification", "Agent"],
       "disallowed_tools": ["WebSearch", "WebFetch", "mcp__github"]
     },
     "events": [{"data": {

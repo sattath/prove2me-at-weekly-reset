@@ -35,9 +35,11 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
    Do not retry, sleep, or wait for a reset. The same applies whenever `p2m usage` (the usage
    gate) exits non-zero during the run, and whenever `p2m check` or `p2m submit` exits 6 (their
    built-in usage checkpoint): use the printed `decision.reason` / usage-gate reason as the stop
-   reason. Never try to work around the usage gate.
+   reason. Never try to work around the usage gate. A scout or prover (Step 1) does not go to
+   steps 3 to 5: it records its claim, runs `p2m stop --worker <name> --reason "<reason>"` (so
+   every other worker stops too) and ends with a one-line report; the main agent finishes the run.
 7. Attack surface: use only Bash, Read, Write, Edit, Glob and Grep, plus PushNotification for
-   the final notification. Never use any MCP tool (name starting with `mcp__`), even if it is
+   the final notification and Agent (only to start this run's scouts and provers, Step 1). Never use any MCP tool (name starting with `mcp__`), even if it is
    available: not the user's connectors, and not the tools built into the cloud session
    (`mcp__github__…`; use `git` for the two repos). Use WebSearch and WebFetch only if `p2m safety` says
    `"allow_web": true`, and then only to read mathematics (papers, documentation, lemma
@@ -80,8 +82,8 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
      "Lean/Mathlib setup failed: <last log line>", steps 4 and 5, stop.
 3. `p2m status`. Note `dry_run`, `claim_limit` (1 in a test run, otherwise none), the caps,
    `min_minutes_before_giving_up` and `run_id`. Read `autoprover.config.json` for
-   `max_consecutive_skips`, `minutes_per_claim`, `allow_disproofs`, `allow_sketches` (env
-   overrides shown by `status` win).
+   `max_consecutive_skips`, `minutes_per_claim`, `allow_disproofs`, `allow_sketches`,
+   `max_parallel_claims`, `max_scouts` (env overrides shown by `status` win).
 4. Earlier runs' logs are already in `logs/` (this repo); `candidates` skips the claims they
    attempted.
 5. `p2m followup > .autoprover/followup.json; echo $?`. Read-only: it fetches the final verdict
@@ -90,41 +92,83 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
 5. Skim `$WS/references/prove.md` (sections "Attach an explanation", "Reductions", "Key rules
    for reductions") once; it defines the explanation style and the sketch rules used below.
 
-## Step 1: choose claims
+## Step 1: scout and provers
 
-1. `p2m candidates > .autoprover/candidates.json`. This list already applies the user's
-   selection settings; never pick claims from anywhere else. If it is empty, summary with stop
-   reason "no eligible candidates", steps 4 and 5, stop.
-2. Order the shortlist, preferring short `statement_chars`, high `closability`, few
-   `platform_imports`, and statements you can see a route to. Work through it one claim at a
-   time. There is no cap on the number of claims: the run's job is to use the time and allowance
-   left before the weekly reset. Keep starting claims until the usage check before a claim says
-   no-go (it also ends the run shortly before the reset), `max_consecutive_skips` claims in a
-   row have been skipped, the failed-submission cap (`max_failed_submissions_per_run`) is
-   reached, or `claim_limit` claims have been attempted (test run).
-   When every claim on the shortlist has a `submit` result or a `record`, get a fresh shortlist:
-   `p2m candidates > .autoprover/candidates.json` again (each call leaves out every claim already
-   offered in this run and looks at more missions). Running out of a shortlist is never a reason
-   to stop; only a refill that comes back empty is ("candidates exhausted").
-3. Test run (`test_run` is true in the config): the run exists to show that every stage works,
-   Lean included. It attempts at most one claim (`claim_limit` 1). Pick the candidate you judge easiest. Even if you then judge it infeasible,
+Claims flow through a queue kept by `p2m` in this run's ledger: a **scout** triages the
+shortlist (fetches a candidate, applies the skip rule, and queues the ones worth a real attempt
+with a note on the route), and **provers** take queued claims and work on them, several at
+once. `p2m` enforces the usage gate, the caps and the stop rules for everyone: `take` runs the
+start-claim usage check and gives each claim its time budget, and `take`/`next-candidate`
+answer `stop` or `done` once the run should end (usage no-go, failed-submission cap, a refilled
+shortlist that came back empty, `max_consecutive_skips` skips in a row, `claim_limit` in a
+test run). Never pick claims from anywhere else.
+
+1. Parallel mode, if the Agent tool is available, `max_parallel_claims` is above 1 and this is
+   not a test run: in ONE message, start 1 scout and `max_parallel_claims` provers as
+   background subagents (Agent tool), named `scout1`, `p1`, `p2`, .... Give each this prompt,
+   with the paths filled in and every environment variable this run exports (including any
+   test override the run's own prompt set, such as `AUTOPROVER_TEST_RESET_AT`):
+
+   > You are worker `<name>` (`<scout|prover>`) of an unattended prove2me-at-weekly-reset run.
+   > No human is available. In every Bash call, first `export AUTOPROVER_DATA=<path>
+   > AUTOPROVER_TOOL=<path> <other exports>` and `cd "$AUTOPROVER_DATA"`. Read
+   > `$AUTOPROVER_TOOL/prompts/routine.md`: follow its Hard rules, the "Worker loops" section
+   > for your role, and Step 2 for each claim. Never run Steps 0, 1, 3, 4 or 5 (the main agent
+   > does). End with a one-line report: claims taken or triaged, and their outcomes.
+
+   Then wait. You are notified as each worker ends; do nothing else meanwhile (no claims of
+   your own). When all have ended, run `p2m queue-status`: for each `unfinished` claim (a worker
+   died mid-claim), `p2m record <id> <name> --status OUT_OF_TIME --note "worker ended
+   mid-claim"` if it is accepted (exit 11 otherwise: then leave it, the summary shows it). Then
+   Step 3, with a stop reason built from `queue-status` (`stop`, else `scouting_done`).
+2. Serial mode, otherwise: run the prover loop below yourself as worker `main`; with no scout
+   running, `take` tells you to scout whenever no claim is ready, so you do both roles in turn.
+   Test run (`test_run` true in the config): the run exists to show that every stage works,
+   Lean included. It attempts at most one claim (`claim_limit` 1); triage the candidates
+   `next-candidate` offers (best first), and even if you judge the one you take infeasible,
    compile at least one Lean file before recording it (its fetched statement, or a scratch file
-   with `import Mathlib` and `example : 2 + 2 = 4 := by norm_num`, via `lake env lean`), and say
-   in the record note whether Lean compiled.
+   with `import Mathlib` and `example : 2 + 2 = 4 := by norm_num`, via `lake env lean`), and
+   say in the record note whether Lean compiled. When the loop ends, go to Step 3 with the
+   reason it ended.
+
+### Worker loops
+
+Wait steps: `sleep <seconds>` (at most 120 per Bash call). Keep `.autoprover/` file names
+unique to your claim or your worker name (e.g. `.autoprover/usage_<worker>.json`).
+
+**Scout** (worker `<s>`): repeat:
+1. `p2m next-candidate --worker <s>`. On `wait`, sleep and repeat. On `done` or `stop`, run
+   `p2m scout-end --worker <s>` and end. On `candidate` (it has `theorem_id`, `theorem_name`,
+   and maybe `handoff`, the note of an earlier run that gave up, and `family_c_skips`):
+2. `p2m fetch <theorem_id> > .autoprover/fetch_<slug>.json; echo $?`. Exit 4: record SKIPPED
+   under rule (d) (Step 2.8) and repeat.
+3. Triage, in at most ~10 minutes: Step 2.1 (discussion) and Step 2.2 (read the statement, test
+   whether it could be false, apply the skip rule). A `handoff` claim is never skipped as (c)
+   on the same grounds: an earlier run already found a route and got stuck at a precise point.
+   If a skip rule applies, record SKIPPED (Step 2.8) and repeat. No Lean proving here; a quick
+   `lake env lean` on a scratch file to test a definition or a small case is fine.
+4. Otherwise `p2m queue-add <theorem_id> --worker <s> --note "<the route you see, the source,
+   lemmas and pitfalls; or 'may be false: <why>'>"` and repeat.
+
+**Prover** (worker `<p>`): repeat:
+1. `p2m take --worker <p>`. On `wait`, sleep and repeat. On `done` or `stop`, end. On `scout`
+   (no claim is ready and fewer than `max_scouts` scouts are active), do scout steps 1 to 4
+   under your own worker name until you queue one claim, or `next-candidate` answers `wait`,
+   `done` or `stop`; then `p2m scout-end --worker <p>` and repeat. On `claim`:
+2. The claim has `theorem_id`, `theorem_name`, `scout_note`, `claim_budget_minutes` (this
+   claim's time budget), `fetch_file` (the `p2m fetch` output: read it instead of fetching
+   again), `solution_file` and `scratch_file`. Work on it as in Step 2, starting at 2.2 with
+   the scout's note as a lead (you may still skip under (a) to (d) if you find a reason the
+   scout missed). Every claim you take ends with a `submit` result or a `record`; then repeat.
 
 ## Step 2: per claim (at most `claim_budget_minutes` wall-clock minutes each)
 
-Before starting each claim (including the first), run
-`p2m usage --for start-claim > .autoprover/usage_claim.json; echo $?`. It is stricter than the
-run-start check (a claim may only start well below the caps). If it exits non-zero, do not
-start the claim: stop as in hard rule 5 (steps 3 to 5, stop reason `decision.reason`).
-Otherwise its `claim_budget_minutes` is this claim's time budget (at most `minutes_per_claim`,
-less when the weekly reset is near).
+The claim's time budget is the `claim_budget_minutes` that `take` printed (at most
+`minutes_per_claim`, less when the weekly reset is near). Record the start with `date +%s`
+and check elapsed time with `date +%s` before every build. When the budget is spent, stop and
+record OUT_OF_TIME (step 2.8).
 
-Record the start with `date +%s` and check elapsed time with `date +%s` before every build.
-When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
-
-1. `p2m fetch <theorem_id> > .autoprover/fetch_<slug>.json`. It mirrors the target and its
+1. (Scout.) `p2m fetch <theorem_id> > .autoprover/fetch_<slug>.json`. It mirrors the target and its
    platform imports into `WS` and prints: `preamble`, `formal_statement`,
    `natural_language_statement`, `source`, `audits`, `previous_submissions`, `decompositions`,
    `solution_file`, `discussion`. Also `grep -h <theorem_id> logs/*.jsonl` for notes from
@@ -180,8 +224,8 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
    - Not allowed: `sorry`, `admit`, `axiom`, `native_decide` (non-standard axiom), importing the
      target's own module `Theorems.Thm_<slug>`.
 6. Iterate locally:
-   - Scratch work goes in `$WS/AutoproverCheck/Scratch.lean`, run with
-     `cd $WS && lake env lean AutoproverCheck/Scratch.lean`. Use `exact?`, `apply?`, `#check`,
+   - Scratch work goes in your claim's `scratch_file` (`$WS/AutoproverCheck/Scratch_<slug>.lean`;
+     other provers use the same folder), run with `cd $WS && lake env lean <scratch_file>`. Use `exact?`, `apply?`, `#check`,
      `#print` there to find lemma names; Mathlib names change between versions, so verify every
      lemma name by `#check` or by grepping `$WS/.lake/packages/mathlib/Mathlib` rather than
      trusting memory. Paste only the final term/tactic into the solution, never `exact?`.
@@ -189,7 +233,7 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
      (background + poll; it runs `lake build`, the sorry/axiom check and the type-match check).
      Exit 0 means `ok: true`. On failure read `problems` and `build_log`, fix, repeat. Exit 6
      means the usage checkpoint said no-go (nothing was built): record the claim as
-     USAGE_LIMIT and stop as in hard rule 5. Exit 9 means the target is no longer submittable
+     USAGE_LIMIT and stop as in hard rule 5 (a worker: `p2m stop`, then end). Exit 9 means the target is no longer submittable
      (closed, deprecated or changed since `fetch`): it is already recorded as TARGET_CHANGED;
      do not `record` it, drop the claim and move to the next one.
    - If `type_match` reports "unchecked", compare your `solution` signature to the target file
@@ -209,9 +253,10 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
    - `p2m submit <theorem_id> <solution_file> [--proof-type disprove] --explanation-file
      .autoprover/expl_<slug>.md` (background + poll; it probes usage, re-runs every gate,
      respects `dry_run` and the failed-submission cap, and polls the verdict). Exit 5 = that many
-     uploads in this run did not end ACCEPTED: stop submitting. Exit 6 = usage no-go, nothing sent: `p2m record <theorem_id>
-     <theorem_name> --status USAGE_LIMIT --note "passed local checks; <reason>"`, then steps 3
-     to 5 with that reason. Exit 9 = target no longer submittable: as for `check`. Exit 10 =
+     uploads in this run did not end ACCEPTED: record the claim (GAVE_UP if the effort rule
+     allows, else SKIPPED with note "failed-submission cap"), then `p2m stop` and end. Exit 6 = usage no-go, nothing sent: `p2m record <theorem_id>
+     <theorem_name> --status USAGE_LIMIT --note "passed local checks; <reason>"`, then stop as in hard rule 5 with that
+     reason. Exit 9 = target no longer submittable: as for `check`. Exit 10 =
      do not upload this theorem again in this run (an earlier upload's outcome is unknown, it
      hit a server error, or this exact proof was already sent). It is already recorded and, if
      unknown, counted as a submission: never resubmit "to be safe"; move to the next claim; a
@@ -242,10 +287,7 @@ When the budget is spent, stop and record OUT_OF_TIME (step 2.8).
    and why each failed>. Next: <the most promising next step and source>.` For SKIPPED, one
    line starting with the skip-rule letter, e.g. `(c) needs ...`. Every claim you started must end with a `submit` result or a `record`.
 
-Then move to the next claim. Stop when the usage check before a claim says no-go, after
-`max_consecutive_skips` SKIPPED claims in a row, when the failed-submission cap is reached, after
-`claim_limit` attempted claims (test run), or when a refilled shortlist comes back empty (step
-1.2). There is no other cap on the number of claims.
+Then go back to your worker loop (Step 1). The loop, not you, decides when the run ends.
 
 ## Step 3: registry, then summary
 
