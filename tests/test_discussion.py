@@ -322,3 +322,76 @@ class ReadSide(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegisterTests(Base):
+    """`p2m register`: links accepted proofs, from this run and earlier runs' logs, in the
+    registry mission's discussion; off unless registry_mission_id is set; never in dry run."""
+
+    REG = "44444444-4444-4444-4444-444444444444"
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["registry_mission_id"] = self.REG
+        self.routes[f"/missions/{self.REG}/comments"] = {"comments": [], "pagination": {"total": 0}}
+
+    def accepted(self, sid, status="ACCEPTED", run=None, **kw):
+        e = {"event": "result", "theorem_id": TID, "theorem_name": "Foo.bar_baz", "status": status,
+             "submission_id": sid, **kw}
+        if run is None:
+            self.m.ledger_append(e)
+        else:  # an earlier run's log: the backfill source
+            self.m.LOGS.mkdir(parents=True, exist_ok=True)
+            with open(self.m.LOGS / f"{run}.jsonl", "a") as f:
+                f.write(json.dumps(e) + "\n")
+
+    def register(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.m.cmd_register(self.api, self.cfg, argparse.Namespace())
+        return json.loads(buf.getvalue())
+
+    def test_off_by_default(self):
+        self.assertEqual(self.m.DEFAULT_CONFIG["registry_mission_id"], "")
+        self.cfg["registry_mission_id"] = ""
+        self.accepted("s1")
+        self.assertEqual(self.register()["status"], "off")
+        self.assertEqual(self.posts, [])
+
+    def test_dry_run_posts_nothing(self):
+        self.cfg["dry_run"] = True
+        self.accepted("s1")
+        self.assertEqual(self.register(), {"status": "dry_run", "would_consider": 1})
+        self.assertEqual(self.posts, [])
+
+    def test_backfills_earlier_runs_and_skips_linked_ones(self):
+        self.accepted("old-1", run="20261101-060000")
+        self.accepted("old-2", status="SKETCH_ACCEPTED", run="20261102-060000")
+        self.accepted("old-3", run="20261102-060000", proof_type="disprove")
+        self.accepted("new-1")
+        self.m.ledger_append({"event": "result", "theorem_id": TID, "status": "GAVE_UP"})
+        self.routes[f"/missions/{self.REG}/comments"] = {
+            "comments": [{"references": [{"type": "solution", "id": "old-1"}]}],
+            "pagination": {"total": 1}}
+        out = self.register()
+        self.assertEqual(sorted(out["posted"]), ["new-1", "old-2", "old-3"])
+        self.assertEqual(out["already_listed"], 1)
+        bodies = {b["body_md"] for _, b, _ in self.posts}
+        self.assertTrue(all(p == f"/missions/{self.REG}/comments" and r is False for p, _, r in self.posts))
+        self.assertIn(f"Reduced [Foo.bar_baz](p2m:theorem/{TID}): [sketch](p2m:sketch/old-2), "
+                      f"submitted by [prove2me-at-weekly-reset]({self.m.SOURCE_URL}).", bodies)
+        self.assertTrue(any(b.startswith("Disproved ") and "solution/old-3" in b for b in bodies))
+
+    def test_backlog_is_capped_per_run(self):
+        n = self.m.MAX_REGISTRY_POSTS_PER_RUN + 4
+        for i in range(n):
+            self.accepted(f"s{i}", run="20261101-060000")
+        out = self.register()
+        self.assertEqual(len(self.posts), self.m.MAX_REGISTRY_POSTS_PER_RUN)
+        self.assertEqual(out["left_for_next_run"], 4)
+
+    def test_unreadable_mission_posts_nothing(self):
+        del self.routes[f"/missions/{self.REG}/comments"]
+        self.accepted("s1")
+        self.assertEqual(self.register()["status"], "failed")
+        self.assertEqual(self.posts, [])

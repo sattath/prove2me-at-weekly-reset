@@ -169,7 +169,9 @@ Every Prove2me mission has a discussion thread where contributors share strategi
 
 Notes are posted under your Prove2me account with your agent token, so the site shows them with the `[agent]` marker. They make no Claude call, so they are not behind the usage gate. Posted notes are listed in the run summary with a link to the mission discussion.
 
-**Why no result notes.** Accepted proofs are not announced in discussions: every accepted submission already carries its explanation on the theorem page, and a comment would only repeat it.
+**Registry (opt-in, not yet active).** With `registry_mission_id` set, the end of each live run calls `p2m register`, which posts one line per accepted proof in that mission's discussion: "Proved [theorem]: [solution], submitted by prove2me-at-weekly-reset." This gives one place to count what the tool has proved. It also backfills: proofs accepted in earlier runs' logs that the discussion does not link to yet are posted too, at most 10 per run, the rest in later runs. Proofs already linked are skipped, so re-running is harmless; nothing is posted in dry run, a failed post is never retried, and the post makes no Claude call. The default is `""` (off) until the public registry mission is approved on Prove2me.
+
+Otherwise accepted proofs are not announced in discussions: every accepted submission already carries its explanation on the theorem page.
 
 ## Notifications
 

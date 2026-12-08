@@ -22,6 +22,7 @@
 
   "discussion": "off",
   "max_comments_per_run": 2,
+  "registry_mission_id": "",
 
   "notify": "important",
 

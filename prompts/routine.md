@@ -18,7 +18,7 @@ your files). Each Bash call may start a fresh shell: re-export `AUTOPROVER_DATA`
 1. Secrets: never print, `cat`, `echo`, `grep` or log `credentials.json`,
    `~/.autoprover-state/access_token.json`, the access token, or the env vars
    `PROVE2ME_CREDENTIALS` and `AUTOPROVER_ENCRYPTION_SECRET`. Never put them in a file you commit.
-2. Writes to Prove2me happen ONLY via `p2m submit` and `p2m deadend`. Never call `/verify` or
+2. Writes to Prove2me happen ONLY via `p2m submit`, `p2m deadend` and `p2m register`. Never call `/verify` or
    `/comments` with curl. Never call `/submit-problem`, `/submit-definition`, or any other
    write endpoint (no other comments, replies, votes, ratings, saves, PATCHes). You may not
    create new theorems or definitions on the platform.
@@ -247,9 +247,14 @@ Then move to the next claim. Stop when the usage check before a claim says no-go
 `claim_limit` attempted claims (test run), or when a refilled shortlist comes back empty (step
 1.2). There is no other cap on the number of claims.
 
-## Step 3: summary
+## Step 3: registry, then summary
 
-`p2m summary --stop-reason "<why the run ended: e.g. candidates exhausted / no candidates /
+First `p2m register; echo $?`. If `registry_mission_id` is set, it posts one line per accepted
+proof (this run's, a followed-up one, or one from an earlier run not yet linked) in that
+mission's discussion, skipping proofs already linked there; otherwise, and in dry run, it does
+nothing. It never stops the run: whatever it prints, carry on. Skip it for stops before Step 2.
+
+Then `p2m summary --stop-reason "<why the run ended: e.g. candidates exhausted / no candidates /
 usage limit / failed-submission cap / error X>"`. This writes `logs/<run_id>.md`, `logs/<run_id>.jsonl`
 and, in dry run, `logs/<run_id>/` (the would-be submissions), and prints the markdown followed
 by one line `NOTIFY: <message or NONE>`. Every `p2m summary` call is followed by steps 4 and 5.
