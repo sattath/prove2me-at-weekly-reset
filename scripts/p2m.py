@@ -603,8 +603,9 @@ def _push_key_file() -> str | None:
     def git(*a):
         return subprocess.run(["git", "-C", str(DATA), *a], capture_output=True, text=True, timeout=120)
     rel = str(KEY_FILE.relative_to(DATA))
-    ref = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD").stdout.strip()
-    branch = ref.split("/", 1)[1] if ref.startswith("origin/") else "main"
+    branch = _data_default_branch(git)
+    if not branch:
+        return "could not tell the data repo's default branch"
     if not git("config", "user.email").stdout.strip():
         git("config", "user.email", "autoprover@users.noreply.github.com")
         git("config", "user.name", "prove2me-at-weekly-reset")
@@ -616,8 +617,24 @@ def _push_key_file() -> str | None:
         p = git("push", "-q", "origin", f"HEAD:{branch}")
         if p.returncode == 0:
             return None
-        git("pull", "-q", "--rebase", "origin", branch)
+        r = git("pull", "-q", "--rebase", "origin", branch)
+        if r.returncode != 0:
+            # Never leave a half-done rebase (conflict markers in the key file) behind.
+            git("rebase", "--abort")
+            return "git pull --rebase failed: " + (r.stderr or r.stdout).strip()[:200]
     return "git push failed: " + (p.stderr or p.stdout).strip()[:200]
+
+
+def _data_default_branch(git) -> str:
+    """The data repo's default branch: the remote's HEAD, else origin/HEAD, else the checked-out branch."""
+    r = git("ls-remote", "--symref", "origin", "HEAD")
+    for line in r.stdout.splitlines():
+        if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
+            return line[len("ref: refs/heads/"):-len("\tHEAD")]
+    ref = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD").stdout.strip()
+    if ref.startswith("origin/"):
+        return ref.split("/", 1)[1]
+    return git("symbolic-ref", "--short", "HEAD").stdout.strip()
 
 
 def cmd_renew_key(api: Api, cfg: dict, args) -> None:

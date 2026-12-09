@@ -234,3 +234,64 @@ class NewSecretTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PushKeyFileGitTests(unittest.TestCase):
+    """_push_key_file against a real local bare remote (no network)."""
+    def setUp(self):
+        import subprocess
+        self.sp = subprocess
+        self.tmp = Path(tempfile.mkdtemp())
+        self.m = load_p2m(self.tmp)
+        self.remote = self.tmp / "remote.git"
+        self.git("init", "-q", "--bare", "-b", "master", str(self.remote), cwd=self.tmp)
+        seed = self.tmp / "seed"
+        self.git("clone", "-q", str(self.remote), str(seed), cwd=self.tmp)
+        self.cfg_user(seed)
+        (seed / "credentials").mkdir()
+        (seed / "credentials" / "prove2me-key.enc").write_text("v1\n")
+        self.git("add", "-A", cwd=seed); self.git("commit", "-qm", "seed", cwd=seed)
+        self.git("push", "-q", "origin", "master", cwd=seed)
+        self.git("push", "-q", "origin", "master:main", cwd=seed)  # a stale main branch
+        (seed / "credentials" / "prove2me-key.enc").write_text("v2\n")
+        self.git("commit", "-qam", "newer key on master", cwd=seed)
+        self.git("push", "-q", "origin", "master", cwd=seed)
+        self.seed = seed
+
+    def git(self, *a, cwd):
+        r = self.sp.run(["git", *a], cwd=cwd, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def cfg_user(self, d):
+        self.git("config", "user.email", "t@example.com", cwd=d); self.git("config", "user.name", "t", cwd=d)
+
+    def clone_as_data(self, origin_head: bool):
+        data = self.m.DATA
+        import shutil
+        shutil.rmtree(data)
+        self.git("clone", "-q", str(self.remote), str(data), cwd=self.tmp)
+        self.cfg_user(data)
+        if not origin_head:
+            self.git("remote", "set-head", "origin", "-d", cwd=data)
+        return data
+
+    def test_pushes_to_default_branch_without_origin_head(self):
+        data = self.clone_as_data(origin_head=False)
+        (data / "credentials" / "prove2me-key.enc").write_text("v3\n")
+        self.assertIsNone(self.m._push_key_file())
+        self.assertIn("newer key", self.git("log", "--oneline", "-3", "master", cwd=self.remote))
+        self.assertEqual(self.git("show", "master:credentials/prove2me-key.enc", cwd=self.remote), "v3\n")
+        self.assertEqual(self.git("show", "main:credentials/prove2me-key.enc", cwd=self.remote), "v1\n")
+
+    def test_conflicting_rebase_is_aborted(self):
+        data = self.clone_as_data(origin_head=True)
+        (self.seed / "credentials" / "prove2me-key.enc").write_text("v4\n")
+        self.git("commit", "-qam", "racing key", cwd=self.seed)
+        self.git("push", "-q", "origin", "master", cwd=self.seed)
+        (data / "credentials" / "prove2me-key.enc").write_text("v3\n")
+        err = self.m._push_key_file()
+        self.assertIsNotNone(err)
+        self.assertIn("rebase", err)
+        self.assertFalse((data / ".git" / "rebase-merge").exists() or (data / ".git" / "rebase-apply").exists())
+        self.assertNotIn("<<<<<<<", (data / "credentials" / "prove2me-key.enc").read_text())
