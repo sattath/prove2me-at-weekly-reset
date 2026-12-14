@@ -54,6 +54,7 @@ MAX_MIRRORED_MODULES = 80
 DISCUSSION_MODES = ("off", "deadends")
 HARD_MAX_COMMENTS_PER_RUN = 5  # max_comments_per_run is clamped to this, whatever the config says
 MAX_REGISTRY_POSTS_PER_RUN = 10  # backlog cap for `p2m register`; the rest wait for the next run
+_REGISTRY_LINK = re.compile(r"p2m:(?:solution|sketch)/([0-9a-fA-F-]{36})")
 
 DEFAULT_CONFIG = {
     # Usage gate (`p2m usage`, also enforced by `check` and `submit`): work only in
@@ -2037,7 +2038,8 @@ def give_up_effort(cfg: dict, theorem_id: str, events: list[dict], now_s: float)
 
 
 def registry_links(api: Api, mission_id: str) -> set[str]:
-    """Submission ids the registry mission's discussion already links to (any author)."""
+    """Submission ids the registry mission's discussion already links to (any author), read
+    from the comments' parsed references and from the p2m: links in their text."""
     seen: set[str] = set()
     offset = 0
     while True:
@@ -2045,8 +2047,9 @@ def registry_links(api: Api, mission_id: str) -> set[str]:
         comments = r.get("comments", [])
         for c in comments:
             for ref in c.get("references") or []:
-                if ref.get("type") in ("solution", "sketch") and ref.get("id"):
+                if isinstance(ref, dict) and ref.get("type") in ("solution", "sketch") and ref.get("id"):
                     seen.add(ref["id"])
+            seen.update(_REGISTRY_LINK.findall(c.get("body_md") or ""))
         total = (r.get("pagination") or {}).get("total")
         offset += len(comments)
         if not comments or (isinstance(total, int) and offset >= total):
@@ -2056,7 +2059,8 @@ def registry_links(api: Api, mission_id: str) -> set[str]:
 def cmd_register(api: Api, cfg: dict, args) -> None:
     """Post one line per accepted proof (this run's and earlier runs') to the registry
     mission's discussion, so every proof made with the tool can be listed in one place.
-    Skips proofs the discussion already links to, so re-running is harmless."""
+    Skips proofs the discussion already links to, so re-running is harmless.
+    --limit lowers the per-run cap; --only restricts it to the given submission ids."""
     mid = (cfg.get("registry_mission_id") or "").strip()
     if not mid:
         print(json.dumps({"status": "off", "reason": "registry_mission_id is not set"}))
@@ -2065,6 +2069,11 @@ def cmd_register(api: Api, cfg: dict, args) -> None:
     for e in [*log_events(), *ledger()]:
         if e.get("event") in ("result", "followup") and e.get("status") in ACCEPTED and e.get("submission_id"):
             accepted[e["submission_id"]] = e
+    only = set(getattr(args, "only", None) or [])
+    if only:
+        accepted = {sid: e for sid, e in accepted.items() if sid in only}
+    limit = getattr(args, "limit", None)
+    cap = MAX_REGISTRY_POSTS_PER_RUN if limit is None else max(0, min(limit, MAX_REGISTRY_POSTS_PER_RUN))
     if cfg["dry_run"]:
         print(json.dumps({"status": "dry_run", "would_consider": len(accepted)}))
         return
@@ -2076,8 +2085,11 @@ def cmd_register(api: Api, cfg: dict, args) -> None:
         return
     todo = [e for sid, e in accepted.items() if sid not in seen]
     posted, failed = [], []
-    for e in todo[:MAX_REGISTRY_POSTS_PER_RUN]:
-        sid, tid = e["submission_id"], e["theorem_id"]
+    for e in todo[:cap]:
+        sid, tid = e["submission_id"], e.get("theorem_id")
+        if not tid:
+            failed.append({"submission_id": sid, "error": "no theorem_id in the log"})
+            continue
         kind = "sketch" if e["status"] == "SKETCH_ACCEPTED" else "solution"
         verb = "Disproved" if e.get("proof_type") == "disprove" else (
             "Reduced" if kind == "sketch" else "Proved")
@@ -2095,7 +2107,7 @@ def cmd_register(api: Api, cfg: dict, args) -> None:
         posted.append(sid)
     print(json.dumps({"status": "ok", "posted": posted, "failed": failed,
                       "already_listed": len(accepted) - len(todo),
-                      "left_for_next_run": max(0, len(todo) - MAX_REGISTRY_POSTS_PER_RUN)}, indent=2))
+                      "left_for_next_run": max(0, len(todo) - cap)}, indent=2))
 
 
 # ---------------------------------------------------------------- claim queue
@@ -2878,8 +2890,10 @@ def main() -> None:
             s.add_argument("--explanation-file")
             s.add_argument("--poll-minutes", type=int, default=20)
     sub.add_parser("followup", help="look up final verdicts of earlier runs' pending submissions (read-only)")
-    sub.add_parser("register", help="link accepted proofs in the registry mission's discussion "
-                   "(registry_mission_id; live runs only, skips ones already linked)")
+    s = sub.add_parser("register", help="link accepted proofs in the registry mission's discussion "
+                       "(registry_mission_id; live runs only, skips ones already linked)")
+    s.add_argument("--limit", type=int, help=f"post at most this many (at most {MAX_REGISTRY_POSTS_PER_RUN})")
+    s.add_argument("--only", nargs="+", metavar="SUBMISSION_ID", help="consider only these accepted submissions")
     s = sub.add_parser("next-candidate", help="scout: next shortlisted theorem to triage (refills the shortlist)")
     s.add_argument("--worker", required=True)
     s = sub.add_parser("queue-add", help="scout: hand a fetched claim to the provers")
